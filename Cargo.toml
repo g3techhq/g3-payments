@@ -3,6 +3,7 @@ name = "g3-payments"
 version = "0.1.0"
 
 edition = "2024"
+rust-version = "1.95"
 description = "Purchases, subscriptions, trials and license keys for G3 apps: one entitlement model over Stripe, the App Store, Google Play and signed licenses."
 repository = "https://github.com/g3techhq/g3-payments"
 readme = "README.md"
@@ -36,8 +37,8 @@ axum = { version = "0.8.9", default-features = false, optional = true }
 tokio = { version = "1.42", default-features = false, features = ["time"], optional = true }
 
 # surreal: the Store on SurrealDB, the version every g3 app pins.
-surrealdb = { version = "=3.2.4", default-features = false, features = ["protocol-ws"], optional = true }
-surrealdb-types = { version = "=3.2.4", optional = true }
+surrealdb = { version = "=4.0.1", default-features = false, features = ["protocol-ws"], optional = true }
+surrealdb-types = { version = "=4.0.1", optional = true }
 
 # standalone: the g3-payments-server binary.
 tracing = { version = "0.1", optional = true }
@@ -65,7 +66,7 @@ sha2 = "0.10"
 # Signs test payloads the way Apple does, with the same ring webpki verifies on.
 ring = "0.17.14"
 tokio = { version = "1.42", features = ["macros", "rt"] }
-surrealdb = { version = "=3.2.4", default-features = false, features = ["kv-mem"] }
+surrealdb = { version = "=4.0.1", default-features = false, features = ["kv-mem"] }
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
