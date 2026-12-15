@@ -3,7 +3,16 @@
 all-features = true
 
 [advisories]
-ignore = []
+# All through SurrealDB (the `surreal` feature and the tests), which the apps
+# already depend on, or chrono. Revisit when SurrealDB updates them.
+ignore = [
+    { id = "RUSTSEC-2025-0141", reason = "bincode is unmaintained; via surrealdb-core -> surrealmx" },
+    { id = "RUSTSEC-2023-0071", reason = "rsa timing side channel, no fix upstream; via surrealdb-core, not used for decryption here" },
+    { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5 timing variability, fixed only in 0.7; via surrealdb-core" },
+    { id = "RUSTSEC-2026-0543", reason = "chrono is marked unmaintained (no vulnerability); through axum_session, Dioxus and SurrealDB" },
+    { id = "RUSTSEC-2026-0542", reason = "humantime is marked unmaintained (no vulnerability); through SurrealDB" },
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek's AVX-512 backend miscomputes; only an explicit opt-in enables that backend, and nothing here does. Through SurrealDB" },
+]
 
 [licenses]
 allow = [
@@ -22,6 +31,34 @@ allow = [
 ]
 confidence-threshold = 0.8
 exceptions = [
+    # SurrealDB, for `surreal` and the tests' in-memory engine; the apps
+    # already depend on it. Nothing else may bring this license in.
+    { crate = "surrealdb", allow = ["BUSL-1.1"] },
+    { crate = "surrealdb-catalog", allow = ["BUSL-1.1"] },
+    { crate = "surrealdb-cnf", allow = ["BUSL-1.1"] },
+    { crate = "surrealdb-collections", allow = ["BUSL-1.1"] },
+    { crate = "surrealdb-common", allow = ["BUSL-1.1"] },
+    { crate = "surrealdb-core", allow = ["BUSL-1.1"] },
+    { crate = "surrealdb-datastore", allow = ["BUSL-1.1"] },
+    { crate = "surrealdb-engine-api", allow = ["BUSL-1.1"] },
+    { crate = "surrealdb-engine-local", allow = ["BUSL-1.1"] },
+    { crate = "surrealdb-expr", allow = ["BUSL-1.1"] },
+    { crate = "surrealdb-iam", allow = ["BUSL-1.1"] },
+    { crate = "surrealdb-idx", allow = ["BUSL-1.1"] },
+    { crate = "surrealdb-keyspace-macro", allow = ["BUSL-1.1"] },
+    { crate = "surrealdb-kvs", allow = ["BUSL-1.1"] },
+    { crate = "surrealdb-kvs-any", allow = ["BUSL-1.1"] },
+    { crate = "surrealdb-kvs-mem", allow = ["BUSL-1.1"] },
+    { crate = "surrealdb-observe", allow = ["BUSL-1.1"] },
+    { crate = "surrealdb-parse-common", allow = ["BUSL-1.1"] },
+    { crate = "surrealdb-parser-next", allow = ["BUSL-1.1"] },
+    { crate = "surrealdb-rpc", allow = ["BUSL-1.1"] },
+    { crate = "surrealdb-runtime", allow = ["BUSL-1.1"] },
+    { crate = "surrealdb-stored-derive", allow = ["BUSL-1.1"] },
+    { crate = "surrealdb-strand", allow = ["BUSL-1.1"] },
+    { crate = "surrealdb-types", allow = ["BUSL-1.1"] },
+    { crate = "surrealdb-types-derive", allow = ["BUSL-1.1"] },
+    { crate = "ext-sort", allow = ["Unlicense"] },
     # The Mozilla CA certificate dataset, through the HTTP client stack.
     { crate = "webpki-roots", allow = ["CDLA-Permissive-2.0"] },
     # The same dataset for rustls-platform-verifier, which the fork's
