@@ -116,6 +116,10 @@ impl From<reqwest::Error> for VerifyError {
     allow(dead_code, reason = "Used by the provider features.")
 )]
 pub(crate) fn http_client() -> Result<reqwest::Client, VerifyError> {
+    #[allow(
+        deprecated,
+        reason = "rustls 0.23.48 deprecates it: ring has no post-quantum key exchange, but it is the one crypto backend that also builds for the browser and phones."
+    )]
     let _ = rustls::crypto::ring::default_provider().install_default();
     reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(15))

@@ -225,6 +225,10 @@ impl LicenseClient {
 /// handshake. Other platforms keep the system's trust store.
 fn http() -> Result<reqwest::Client, ActivateError> {
     #[cfg(not(target_arch = "wasm32"))]
+    #[allow(
+        deprecated,
+        reason = "rustls 0.23.48 deprecates it: ring has no post-quantum key exchange, but it is the one crypto backend that also builds for the browser and phones."
+    )]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let builder = reqwest::Client::builder();
     #[cfg(not(target_arch = "wasm32"))]
