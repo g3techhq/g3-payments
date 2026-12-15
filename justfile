@@ -4,6 +4,10 @@ set windows-shell := ["powershell.exe", "-NoLogo", "-NoProfile", "-Command"]
 # its prebuilt objects spare a NASM install on Windows.
 export AWS_LC_SYS_PREBUILT_NASM := "1"
 
+# The in-memory SurrealDB the store's tests run recurses deeply in a debug
+# build and overflows the default 2 MiB test-thread stack.
+export RUST_MIN_STACK := "8388608"
+
 default:
     @just --list
 
