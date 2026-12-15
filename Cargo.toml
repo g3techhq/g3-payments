@@ -39,6 +39,9 @@ tokio = { version = "1.42", default-features = false, features = ["time"], optio
 # surreal: the Store on SurrealDB, the version every g3 app pins.
 surrealdb = { version = "=4.0.1", default-features = false, features = ["protocol-ws"], optional = true }
 surrealdb-types = { version = "=4.0.1", optional = true }
+# surrealdb-types 4.0.1 takes any 4.x derive, and the 4.1 derive does not
+# build with it; this keeps a fresh resolve on the matching one.
+surrealdb-types-derive = { version = "=4.0.1", optional = true }
 
 # standalone: the g3-payments-server binary.
 tracing = { version = "0.1", optional = true }
@@ -99,7 +102,7 @@ play = ["server"]
 # Issuing license keys, machine-limited activation, and signing licenses.
 license-server = ["server", "license", "axum/json"]
 # The Store trait implemented on SurrealDB.
-surreal = ["server", "dep:surrealdb", "dep:surrealdb-types"]
+surreal = ["server", "dep:surrealdb", "dep:surrealdb-types", "dep:surrealdb-types-derive"]
 # The g3-payments-server binary: Stripe Checkout and license keys for apps
 # that have no server of their own, several apps per process.
 standalone = ["license-server", "stripe", "surreal", "dep:tokio", "tokio/rt-multi-thread", "tokio/macros", "tokio/net", "tokio/signal", "axum/http1", "axum/tokio", "axum/json", "axum/query", "dep:tracing", "dep:tracing-subscriber"]

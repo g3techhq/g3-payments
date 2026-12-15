@@ -97,7 +97,7 @@ If you could not do one of these, say which and why.
 
 - Releases publish from `publish-crates.yml` (crates.io trusted publishing).
   Do not run `cargo publish` by hand, and do not release without the
-  maintainer's go-ahead. Apps take `main` by git until Dioxus 0.8.0 ships.
+  maintainer's go-ahead.
 - Local builds are pointed at sibling checkouts by a config outside the
   repository; never commit a `Cargo.lock` that resolves to local paths.
 - Commits follow Conventional Commits; lefthook checks them.

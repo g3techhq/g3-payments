@@ -50,14 +50,9 @@ build.
 
 ## Using it
 
-Until Dioxus 0.8.0 ships, apps take `main` by git:
-
 ```toml
 [dependencies]
 g3-payments = { version = "0.1", features = ["native"] }
-
-[patch.crates-io]
-g3-payments = { git = "https://github.com/g3techhq/g3-payments", branch = "main" }
 ```
 
 ## The standalone server
