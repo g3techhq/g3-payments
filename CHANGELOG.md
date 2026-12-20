@@ -6,6 +6,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-19
+
+### Added
+
+- `surreal`: each `SurrealStore` query is named in traces as a
+  `db payments.store.<function>` span, the shape g3-telemetry's `.traced`
+  gives an app's own queries, so an app that exports traces shows them by
+  name. Nothing changes for one that exports no traces.
+
 ## [0.1.0] - 2026-12-14
 
 ### Added
