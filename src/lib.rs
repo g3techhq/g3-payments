@@ -35,3 +35,6 @@ pub mod license;
 
 #[cfg(feature = "server")]
 pub mod server;
+
+#[cfg(feature = "surreal")]
+mod traced;

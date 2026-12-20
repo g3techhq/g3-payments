@@ -14,6 +14,7 @@ use super::store::{PurchaseRecord, Store, StoreError};
 use crate::entitlements::{
     Entitlement, EntitlementSnapshot, EntitlementStatus, ProductKey, Provider,
 };
+use crate::traced::Traced;
 
 #[cfg(feature = "license-server")]
 use super::license_keys::{Activation, Activations, Added};
@@ -39,6 +40,7 @@ impl SurrealStore {
     /// Loads [`SCHEMA`].
     pub async fn apply_schema(db: &Surreal<Any>) -> Result<(), StoreError> {
         db.query(SCHEMA)
+            .traced("payments.store.apply_schema")
             .await
             .map_err(unavailable)?
             .check()
@@ -160,6 +162,7 @@ impl Store for SurrealStore {
             .bind(("status", status_name(record.status)))
             .bind(("expires", record.expires_at_unix))
             .bind(("created", record.event_created))
+            .traced("payments.store.record")
             .await
             .map_err(unavailable)?
             .check()
@@ -184,6 +187,7 @@ impl Store for SurrealStore {
             .bind(("status", status_name(status)))
             .bind(("expires", expires_at_unix))
             .bind(("created", event_created))
+            .traced("payments.store.update")
             .await
             .map_err(unavailable)?
             .check()
@@ -200,6 +204,7 @@ impl Store for SurrealStore {
             .bind(("app", self.app.clone()))
             .bind(("provider", provider_name(provider)))
             .bind(("purchase", id.to_string()))
+            .traced("payments.store.owner_of")
             .await
             .map_err(unavailable)?;
         let owners: Vec<String> = response.take(0).map_err(unavailable)?;
@@ -212,6 +217,7 @@ impl Store for SurrealStore {
             .query("SELECT product, provider, purchase_id, status, expires_at, event_created FROM pay_purchase WHERE app = $app AND owner = $owner;")
             .bind(("app", self.app.clone()))
             .bind(("owner", owner.to_string()))
+            .traced("payments.store.snapshot")
             .await
             .map_err(unavailable)?;
         let rows: Vec<Row> = response.take(0).map_err(unavailable)?;
@@ -254,6 +260,7 @@ impl Store for SurrealStore {
             .bind(("app", self.app.clone()))
             .bind(("provider", provider_name(provider)))
             .bind(("event", event_id.to_string()))
+            .traced("payments.store.event_seen")
             .await
             .map_err(unavailable)?;
         let seen: Vec<String> = response.take(0).map_err(unavailable)?;
@@ -266,6 +273,7 @@ impl Store for SurrealStore {
             .bind(("app", self.app.clone()))
             .bind(("provider", provider_name(provider)))
             .bind(("event", event_id.to_string()))
+            .traced("payments.store.mark_event")
             .await
             .map_err(unavailable)?
             .check()
@@ -290,6 +298,7 @@ impl Activations for SurrealStore {
             .query("SELECT machine, name, activated_at FROM license_activation WHERE app = $app AND key_id = $key ORDER BY activated_at;")
             .bind(("app", self.app.clone()))
             .bind(("key", key_id.to_string()))
+            .traced("payments.store.activations")
             .await
             .map_err(unavailable)?;
         let rows: Vec<ActivationRow> = response.take(0).map_err(unavailable)?;
@@ -331,6 +340,7 @@ impl Activations for SurrealStore {
             .bind(("name", activation.name))
             .bind(("at", activation.activated_at))
             .bind(("limit", i64::from(limit)))
+            .traced("payments.store.add")
             .await
             .map_err(unavailable)?
             .check()
@@ -350,6 +360,7 @@ impl Activations for SurrealStore {
             .bind(("app", self.app.clone()))
             .bind(("key", key_id.to_string()))
             .bind(("machine", machine.to_string()))
+            .traced("payments.store.remove")
             .await
             .map_err(unavailable)?
             .check()

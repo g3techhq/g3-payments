@@ -43,7 +43,8 @@ surrealdb-types = { version = "=4.0.1", optional = true }
 # build with it; this keeps a fresh resolve on the matching one.
 surrealdb-types-derive = { version = "=4.0.1", optional = true }
 
-# standalone: the g3-payments-server binary.
+# standalone: the g3-payments-server binary. surreal: names its queries in
+# traces (src/traced.rs).
 tracing = { version = "0.1", optional = true }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "ansi"], optional = true }
 
@@ -112,7 +113,7 @@ play = ["server"]
 # Issuing license keys, machine-limited activation, and signing licenses.
 license-server = ["server", "license", "axum/json"]
 # The Store trait implemented on SurrealDB.
-surreal = ["server", "dep:surrealdb", "dep:surrealdb-types", "dep:surrealdb-types-derive"]
+surreal = ["server", "dep:surrealdb", "dep:surrealdb-types", "dep:surrealdb-types-derive", "dep:tracing"]
 # The g3-payments-server binary: Stripe Checkout and license keys for apps
 # that have no server of their own, several apps per process.
 standalone = ["license-server", "stripe", "surreal", "dep:tokio", "tokio/rt-multi-thread", "tokio/macros", "tokio/net", "tokio/signal", "axum/http1", "axum/tokio", "axum/json", "axum/query", "dep:tracing", "dep:tracing-subscriber"]
