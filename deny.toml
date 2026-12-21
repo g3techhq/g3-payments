@@ -52,6 +52,7 @@ exceptions = [
     { crate = "surrealdb-observe", allow = ["BUSL-1.1"] },
     { crate = "surrealdb-parse-common", allow = ["BUSL-1.1"] },
     { crate = "surrealdb-parser-next", allow = ["BUSL-1.1"] },
+    { crate = "surrealdb-cbor", allow = ["BUSL-1.1"] },
     { crate = "surrealdb-rpc", allow = ["BUSL-1.1"] },
     { crate = "surrealdb-runtime", allow = ["BUSL-1.1"] },
     { crate = "surrealdb-stored-derive", allow = ["BUSL-1.1"] },

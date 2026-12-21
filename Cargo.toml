@@ -1,6 +1,6 @@
 [package]
 name = "g3-payments"
-version = "0.1.1"
+version = "0.2.0"
 
 edition = "2024"
 rust-version = "1.95"
@@ -37,11 +37,10 @@ axum = { version = "0.8.9", default-features = false, optional = true }
 tokio = { version = "1.42", default-features = false, features = ["time"], optional = true }
 
 # surreal: the Store on SurrealDB, the version every g3 app pins.
-surrealdb = { version = "=4.0.1", default-features = false, features = ["protocol-ws"], optional = true }
-surrealdb-types = { version = "=4.0.1", optional = true }
-# surrealdb-types 4.0.1 takes any 4.x derive, and the 4.1 derive does not
-# build with it; this keeps a fresh resolve on the matching one.
-surrealdb-types-derive = { version = "=4.0.1", optional = true }
+surrealdb = { version = "=4.1.2", default-features = false, features = ["protocol-ws"], optional = true }
+surrealdb-types = { version = "=4.1.2", optional = true }
+# Kept on the same release as surrealdb-types.
+surrealdb-types-derive = { version = "=4.1.2", optional = true }
 
 # standalone: the g3-payments-server binary. surreal: names its queries in
 # traces (src/traced.rs).
@@ -70,17 +69,7 @@ sha2 = "0.10"
 # Signs test payloads the way Apple does, with the same ring webpki verifies on.
 ring = "0.17.14"
 tokio = { version = "1.42", features = ["macros", "rt"] }
-surrealdb = { version = "=4.0.1", default-features = false, features = ["kv-mem"] }
-# surrealdb 4.0.1's crates take any 4.x of each other, and these changed
-# incompatibly in 4.1, so the embedded engine above fails to build on a fresh
-# resolve. Test-only: the server build (protocol-ws) does not reach them.
-surrealdb-collections = "=4.0.1"
-surrealdb-iam = "=4.0.1"
-surrealdb-keyspace-macro = "=4.0.1"
-surrealdb-parse-common = "=4.0.1"
-surrealdb-parser-next = "=4.0.1"
-surrealdb-stored-derive = "=4.0.1"
-surrealdb-strand = "=4.0.1"
+surrealdb = { version = "=4.1.2", default-features = false, features = ["kv-mem"] }
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"

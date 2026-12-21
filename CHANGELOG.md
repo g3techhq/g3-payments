@@ -6,6 +6,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-21
+
+### Changed
+
+- **Breaking:** the `surreal` Store is built on SurrealDB 4.1.2 (was 4.0.1),
+  pinned exactly like the apps. Apps move to `surrealdb = "=4.1.2"`,
+  `surrealdb-types = "=4.1.2"` and `g3-payments = "0.2"` together.
+
 ## [0.1.1] - 2026-12-19
 
 ### Added
