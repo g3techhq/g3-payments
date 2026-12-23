@@ -6,6 +6,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `license`: `LicenseState::load_with_backup` and `save_with_backup` keep a second
+  copy of the trial clock (never the key or the license), and
+  `trial_backup_path` says where it goes on Windows. Deleting or damaging an
+  app's `license.json` no longer starts the trial again.
+
 ## [0.2.0] - 2026-12-21
 
 ### Changed

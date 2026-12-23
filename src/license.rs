@@ -24,7 +24,7 @@ pub mod state;
 
 pub use client::{ActivateError, CheckOutcome, LicenseClient};
 pub use file::{LicenseClaims, LicenseFileError, key_id, normalize_key};
-pub use state::{Access, LicenseState};
+pub use state::{Access, LicenseState, trial_backup_path};
 
 /// How long a trial lasts.
 pub const TRIAL_DAYS: i64 = 14;
