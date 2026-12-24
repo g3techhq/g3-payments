@@ -206,6 +206,20 @@ pub trait Store: Send + Sync {
         self.record(owner, record)
     }
 
+    /// Stores a Google Play subscription as Google has it now, for `owner`.
+    /// `record` is what the default [`record`](Self::record)s; a store that
+    /// keeps more (auto-renewal) reads `subscription` too.
+    #[cfg(feature = "play")]
+    fn record_play_subscription(
+        &self,
+        owner: &str,
+        subscription: &super::play::PlaySubscription,
+        record: PurchaseRecord,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send {
+        let _ = subscription;
+        self.record(owner, record)
+    }
+
     /// What `owner` has, for its clients.
     fn snapshot(
         &self,

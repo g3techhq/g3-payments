@@ -63,8 +63,6 @@ pub enum VerifyError {
     InvalidProof,
     /// The product is not in the app's catalog for this provider.
     UnknownProduct,
-    /// This kind of product is not verified for this provider yet.
-    Unsupported,
     /// The provider has no such purchase.
     NotFound,
     /// The provider knows the purchase, but it is not a current purchase of
@@ -90,7 +88,6 @@ impl std::fmt::Display for VerifyError {
         match self {
             Self::InvalidProof => f.write_str("invalid_purchase_proof"),
             Self::UnknownProduct => f.write_str("unknown_product"),
-            Self::Unsupported => f.write_str("unsupported_product_kind"),
             Self::NotFound => f.write_str("purchase_not_found"),
             Self::Rejected => f.write_str("purchase_rejected"),
             Self::Unavailable(detail) => write!(f, "provider_unavailable: {detail}"),

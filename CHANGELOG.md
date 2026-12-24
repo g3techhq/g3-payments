@@ -8,10 +8,28 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `play`: subscriptions. `PlayClient::subscription` reads one from Google,
+  `verify_native` claims it, and `acknowledge` keeps Google from refunding it
+  after three days. `PaymentsService::handle_play_notification` takes real-time
+  developer notifications (renewed, cancelled, on hold, refunded, signed up
+  again), and `refresh_play_subscription` catches one that never came. A store
+  that keeps more than the purchase record overrides
+  `Store::record_play_subscription`. New setting, needed for notifications:
+  `GOOGLE_PLAY_NOTIFICATION_SECRET`.
 - `license`: `LicenseState::load_with_backup` and `save_with_backup` keep a second
   copy of the trial clock (never the key or the license), and
   `trial_backup_path` says where it goes on Windows. Deleting or damaging an
   app's `license.json` no longer starts the trial again.
+
+### Changed
+
+- **Breaking:** `PlayConfig` has a `notification_secret`. `PlayConfig::from_env`
+  fills it.
+
+### Removed
+
+- **Breaking:** `VerifyError::Unsupported`. Every kind of product is verified for
+  every provider now.
 
 ## [0.2.0] - 2026-12-21
 

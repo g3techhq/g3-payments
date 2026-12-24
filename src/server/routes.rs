@@ -2,6 +2,7 @@
 //!
 //! - `POST /stripe_webhooks` (feature `stripe`)
 //! - `POST /app_store_notifications` (feature `app-store`)
+//! - `POST /play_notifications?token=<secret>` (feature `play`)
 //!
 //! The paths are the ones Swift Circuits and Greenside Partee already give
 //! Stripe and App Store Connect, so mounting these changes nothing there.
@@ -35,12 +36,17 @@ pub fn routes<S: Store + 'static>(service: Arc<PaymentsService<S>>) -> Router {
         "/app_store_notifications",
         axum::routing::post(app_store::handle::<S>).with_state(service.clone()),
     );
+    #[cfg(feature = "play")]
+    let router = router.route(
+        "/play_notifications",
+        axum::routing::post(play::handle::<S>).with_state(service.clone()),
+    );
     let _ = service;
     router
 }
 
 #[cfg_attr(
-    not(any(feature = "stripe", feature = "app-store")),
+    not(any(feature = "stripe", feature = "app-store", feature = "play")),
     allow(dead_code, reason = "Used by the webhook routes.")
 )]
 fn status(result: Result<WebhookOutcome, WebhookFailure>) -> StatusCode {
@@ -94,5 +100,23 @@ mod app_store {
                 .handle_app_store_notification(&notification.signed_payload)
                 .await,
         )
+    }
+}
+
+#[cfg(feature = "play")]
+mod play {
+    use super::*;
+    use axum::{
+        body::Bytes,
+        extract::{RawQuery, State},
+    };
+
+    pub(super) async fn handle<S: Store + 'static>(
+        State(service): State<Arc<PaymentsService<S>>>,
+        RawQuery(query): RawQuery,
+        body: Bytes,
+    ) -> StatusCode {
+        let secret = crate::server::play::secret_of(query.as_deref().unwrap_or_default());
+        status(service.handle_play_notification(&secret, &body).await)
     }
 }

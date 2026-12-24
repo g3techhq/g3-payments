@@ -9,6 +9,8 @@ use super::{
     VerifiedPurchase, VerifyError, now_unix,
     store::{PurchaseRecord, Store, StoreError},
 };
+#[cfg(feature = "play")]
+use crate::catalog::PurchaseKind;
 use crate::{
     catalog::Catalog,
     entitlements::{Entitlement, EntitlementSnapshot, EntitlementStatus, Provider, PurchaseProof},
@@ -17,7 +19,7 @@ use crate::{
 #[cfg(feature = "app-store")]
 use super::app_store::{AppStoreClient, AppStorePurchase, NotificationAction};
 #[cfg(feature = "play")]
-use super::play::PlayClient;
+use super::play::{self, PlayClient, PlaySubscription};
 #[cfg(feature = "stripe")]
 use super::{
     store::SubscriptionChange,
@@ -188,14 +190,21 @@ impl<S: Store> PaymentsService<S> {
             return Err(PaymentsError::NeedsOriginalAccount);
         }
         let record = active_record(verified.purchase, now_unix());
-        match verified.app_store {
+        match verified.detail {
             #[cfg(feature = "app-store")]
-            Some(app_store) => {
+            Detail::AppStore(app_store) => {
                 self.store
                     .record_app_store(owner, &app_store, record)
                     .await?
             }
-            _ => self.store.record(owner, record).await?,
+            #[cfg(feature = "play")]
+            Detail::PlaySubscription(subscription) => {
+                self.store
+                    .record_play_subscription(owner, &subscription, record)
+                    .await?;
+                self.acknowledge(&subscription).await;
+            }
+            Detail::None => self.store.record(owner, record).await?,
         }
         self.snapshot(owner).await
     }
@@ -211,7 +220,7 @@ impl<S: Store> PaymentsService<S> {
                 let app_store = client.verify(&self.catalog, proof).await?;
                 Ok(Verified {
                     purchase: app_store.clone().into_verified()?,
-                    app_store: Some(app_store),
+                    detail: Detail::AppStore(app_store),
                 })
             }
             #[cfg(feature = "play")]
@@ -220,9 +229,17 @@ impl<S: Store> PaymentsService<S> {
                     .play
                     .as_ref()
                     .ok_or(PaymentsError::NotConfigured(Provider::PlayStore))?;
+                let kind = self.catalog.get(&proof.product).map(|sold| sold.kind);
+                if kind == Some(PurchaseKind::Subscription) {
+                    let subscription = client.verify_subscription(&self.catalog, proof).await?;
+                    return Ok(Verified {
+                        purchase: subscription.clone().into_verified(),
+                        detail: Detail::PlaySubscription(subscription),
+                    });
+                }
                 Ok(Verified {
                     purchase: client.verify(&self.catalog, proof).await?,
-                    app_store: None,
+                    detail: Detail::None,
                 })
             }
             provider => Err(PaymentsError::NotConfigured(provider)),
@@ -388,20 +405,114 @@ impl<S: Store> PaymentsService<S> {
     }
 }
 
-/// A verified purchase, and Apple's whole answer when it came from the App
-/// Store, for a store that keeps more than the purchase record.
+#[cfg(feature = "play")]
+impl<S: Store> PaymentsService<S> {
+    /// Handles one Google Play real-time developer notification: the secret
+    /// in the address Pub/Sub was given, and the body it pushed.
+    pub async fn handle_play_notification(
+        &self,
+        secret: &str,
+        body: &[u8],
+    ) -> Result<WebhookOutcome, WebhookFailure> {
+        let client = self
+            .play
+            .as_ref()
+            .ok_or_else(|| WebhookFailure::Retry("Google Play is not configured".into()))?;
+        let token = match client.route_notification(secret, body) {
+            Ok(play::NotificationAction::Refresh { purchase_token }) => purchase_token,
+            Ok(play::NotificationAction::Ignore(reason)) => {
+                return Ok(WebhookOutcome::Ignored(reason));
+            }
+            Err(_) => return Err(WebhookFailure::Rejected),
+        };
+        let subscription = match client.subscription(&self.catalog, &token).await {
+            Ok(subscription) => subscription,
+            // Not paid yet, another product's, or so old that Google forgot
+            // it. Sending it again would change nothing.
+            Err(VerifyError::Rejected | VerifyError::NotFound) => {
+                return Ok(WebhookOutcome::Ignored("not_a_paid_subscription"));
+            }
+            Err(error) => return Err(WebhookFailure::Retry(error.to_string())),
+        };
+        // Somebody who signs up again in Google Play itself brings a new
+        // token, which only names the one their account is known by.
+        let mut owner = self.store.owner_of(Provider::PlayStore, &token).await?;
+        if owner.is_none()
+            && let Some(linked) = &subscription.linked_purchase_token
+        {
+            owner = self.store.owner_of(Provider::PlayStore, linked).await?;
+        }
+        let Some(owner) = owner else {
+            return Ok(WebhookOutcome::Unlinked);
+        };
+        let record = active_record(subscription.clone().into_verified(), now_unix());
+        let outcome = stored(
+            self.store
+                .record_play_subscription(&owner, &subscription, record)
+                .await,
+        )?;
+        if outcome == WebhookOutcome::Handled {
+            self.acknowledge(&subscription).await;
+        }
+        Ok(outcome)
+    }
+
+    /// Brings `owner`'s Google Play subscription up to date, for a
+    /// notification that never came.
+    pub async fn refresh_play_subscription(
+        &self,
+        owner: &str,
+        purchase_token: &str,
+    ) -> Result<(), PaymentsError> {
+        let client = self
+            .play
+            .as_ref()
+            .ok_or(PaymentsError::NotConfigured(Provider::PlayStore))?;
+        let subscription = client.subscription(&self.catalog, purchase_token).await?;
+        let record = active_record(subscription.clone().into_verified(), now_unix());
+        self.store
+            .record_play_subscription(owner, &subscription, record)
+            .await?;
+        self.acknowledge(&subscription).await;
+        Ok(())
+    }
+
+    /// Tells Google that a stored subscription was delivered. A failure is
+    /// left for the next notification or refresh, and the app acknowledges it
+    /// as well: Google allows three days.
+    async fn acknowledge(&self, subscription: &PlaySubscription) {
+        if subscription.needs_acknowledging
+            && let Some(client) = &self.play
+        {
+            let _ = client.acknowledge(&self.catalog, subscription).await;
+        }
+    }
+}
+
+/// A verified purchase, and the provider's whole answer, for a store that
+/// keeps more than the purchase record.
 struct Verified {
     purchase: VerifiedPurchase,
+    detail: Detail,
+}
+
+#[cfg_attr(
+    not(feature = "play"),
+    allow(dead_code, reason = "Every other provider brings its own detail.")
+)]
+enum Detail {
     #[cfg(feature = "app-store")]
-    app_store: Option<AppStorePurchase>,
-    #[cfg(not(feature = "app-store"))]
-    app_store: Option<std::convert::Infallible>,
+    AppStore(AppStorePurchase),
+    #[cfg(feature = "play")]
+    PlaySubscription(PlaySubscription),
+    /// A one-time purchase: the record says everything.
+    None,
 }
 
 /// A write's result as an outcome: a claim conflict will not resolve on a
 /// retry, so it is reported rather than failed.
 #[cfg_attr(
-    not(any(feature = "stripe", feature = "app-store")),
+    not(any(feature = "stripe", feature = "app-store", feature = "play")),
     allow(dead_code, reason = "Used by the webhook handlers.")
 )]
 fn stored(result: Result<(), StoreError>) -> Result<WebhookOutcome, WebhookFailure> {
@@ -461,9 +572,200 @@ mod tests {
                 .store_id("com.example.app.full_game"),
             CatalogProduct::new("membership", PurchaseKind::Subscription)
                 .stripe_price("price_annual")
-                .app_store_id("com.example.app.annual"),
+                .store_id("com.example.app.annual"),
         ])
         .unwrap()
+    }
+
+    #[cfg(feature = "play")]
+    mod google_play {
+        use super::*;
+        use crate::server::play::testing::{Google, push};
+
+        const READ: &str = "GET /androidpublisher/v3/applications/com.example.game/purchases/subscriptionsv2/tokens/";
+
+        fn proof(token: &str) -> PurchaseProof {
+            PurchaseProof {
+                provider: Provider::PlayStore,
+                product: ProductKey::from("membership"),
+                token: token.into(),
+                transaction_id: token.into(),
+            }
+        }
+
+        fn says(
+            google: &Google,
+            state: &str,
+            expiry: &str,
+            linked: Option<&str>,
+            acknowledged: bool,
+        ) {
+            *google.says.lock().unwrap() = (
+                200,
+                serde_json::json!({
+                    "subscriptionState": state,
+                    "acknowledgementState": if acknowledged { "ACKNOWLEDGEMENT_STATE_ACKNOWLEDGED" } else { "ACKNOWLEDGEMENT_STATE_PENDING" },
+                    "linkedPurchaseToken": linked,
+                    "lineItems": [{ "productId": "com.example.app.annual", "expiryTime": expiry, "autoRenewingPlan": { "autoRenewEnabled": true } }]
+                }),
+            );
+        }
+
+        fn about(token: &str) -> Vec<u8> {
+            push(serde_json::json!({
+                "packageName": "com.example.game",
+                "subscriptionNotification": { "notificationType": 2, "purchaseToken": token }
+            }))
+        }
+
+        async fn until(service: &PaymentsService<MemoryStore>, owner: &str) -> Option<i64> {
+            let snapshot = service.snapshot(owner).await.unwrap();
+            snapshot
+                .items
+                .get(&ProductKey::from("membership"))?
+                .expires_at_unix
+        }
+
+        const ACTIVE: &str = "SUBSCRIPTION_STATE_ACTIVE";
+
+        #[tokio::test]
+        async fn a_membership_is_bought_acknowledged_renewed_and_ended() {
+            let google = Google::start().await;
+            let service =
+                PaymentsService::new(catalog(), MemoryStore::new()).with_play(google.client());
+
+            says(&google, ACTIVE, "2100-01-01T00:00:00Z", None, false);
+            let bought = service
+                .verify_native(Some("ann"), &proof("one"))
+                .await
+                .unwrap();
+            assert!(bought.owns_at("membership", now_unix()));
+            assert_eq!(google.asked(), [
+                format!("{READ}one"),
+                "POST /androidpublisher/v3/applications/com.example.game/purchases/subscriptions/com.example.app.annual/tokens/one:acknowledge".into(),
+            ]);
+
+            // Renewed. Nothing is left to acknowledge.
+            says(&google, ACTIVE, "2101-01-01T00:00:00Z", None, true);
+            assert_eq!(
+                service
+                    .handle_play_notification("our-secret", &about("one"))
+                    .await,
+                Ok(WebhookOutcome::Handled)
+            );
+            assert_eq!(until(&service, "ann").await, Some(4_133_980_800));
+            assert_eq!(google.asked(), [format!("{READ}one")]);
+
+            // Signed up again in Google Play itself, without the app.
+            says(&google, ACTIVE, "2102-01-01T00:00:00Z", Some("one"), false);
+            assert_eq!(
+                service
+                    .handle_play_notification("our-secret", &about("two"))
+                    .await,
+                Ok(WebhookOutcome::Handled)
+            );
+            assert_eq!(
+                service.store().owner_of(Provider::PlayStore, "two").await,
+                Ok(Some("ann".into()))
+            );
+            assert_eq!(google.asked().len(), 2, "read and acknowledged");
+
+            // Refunded: Google ends it at once.
+            says(
+                &google,
+                "SUBSCRIPTION_STATE_EXPIRED",
+                "2026-01-01T00:00:00Z",
+                Some("one"),
+                true,
+            );
+            service
+                .refresh_play_subscription("ann", "two")
+                .await
+                .unwrap();
+            let (_, record) = service.store().get(Provider::PlayStore, "two").unwrap();
+            assert!(record.expires_at_unix.unwrap() <= now_unix());
+        }
+
+        #[tokio::test]
+        async fn a_membership_stays_with_the_account_that_claimed_it() {
+            let google = Google::start().await;
+            let service =
+                PaymentsService::new(catalog(), MemoryStore::new()).with_play(google.client());
+            says(&google, ACTIVE, "2100-01-01T00:00:00Z", None, true);
+            service
+                .verify_native(Some("ann"), &proof("one"))
+                .await
+                .unwrap();
+            assert_eq!(
+                service.verify_native(Some("ben"), &proof("one")).await,
+                Err(PaymentsError::NeedsOriginalAccount)
+            );
+            // Nor through the subscription that replaced it.
+            says(&google, ACTIVE, "2100-01-01T00:00:00Z", Some("one"), true);
+            assert_eq!(
+                service.verify_native(Some("ben"), &proof("two")).await,
+                Err(PaymentsError::NeedsOriginalAccount)
+            );
+            assert_eq!(until(&service, "ben").await, None);
+        }
+
+        #[tokio::test]
+        async fn notifications_are_refused_ignored_or_sent_again_as_they_should_be() {
+            let google = Google::start().await;
+            let service =
+                PaymentsService::new(catalog(), MemoryStore::new()).with_play(google.client());
+            assert_eq!(
+                service
+                    .handle_play_notification("guess", &about("one"))
+                    .await,
+                Err(WebhookFailure::Rejected)
+            );
+            assert!(
+                google.asked().is_empty(),
+                "a forged one costs Google nothing"
+            );
+
+            says(&google, ACTIVE, "2100-01-01T00:00:00Z", None, false);
+            assert_eq!(
+                service
+                    .handle_play_notification("our-secret", &about("one"))
+                    .await,
+                Ok(WebhookOutcome::Unlinked)
+            );
+            assert_eq!(
+                google.asked(),
+                [format!("{READ}one")],
+                "nobody has it yet, so it is not acknowledged"
+            );
+
+            says(
+                &google,
+                "SUBSCRIPTION_STATE_PENDING",
+                "2100-01-01T00:00:00Z",
+                None,
+                false,
+            );
+            assert_eq!(
+                service
+                    .handle_play_notification("our-secret", &about("one"))
+                    .await,
+                Ok(WebhookOutcome::Ignored("not_a_paid_subscription"))
+            );
+            google.says.lock().unwrap().0 = 410;
+            assert_eq!(
+                service
+                    .handle_play_notification("our-secret", &about("one"))
+                    .await,
+                Ok(WebhookOutcome::Ignored("not_a_paid_subscription"))
+            );
+            google.says.lock().unwrap().0 = 503;
+            assert!(matches!(
+                service
+                    .handle_play_notification("our-secret", &about("one"))
+                    .await,
+                Err(WebhookFailure::Retry(_))
+            ));
+        }
     }
 
     fn record(id: &str, created: i64) -> PurchaseRecord {

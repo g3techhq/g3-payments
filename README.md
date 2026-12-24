@@ -6,8 +6,9 @@ same entitlement snapshot, so app code asks one question: does this user own
 this product? G3 apps use it, and nothing in it is specific to them.
 
 **Status: early.** The shared types, Apple signed-data checks, Stripe, license
-keys with trials, the SurrealDB store and the standalone server work. The
-`native` store coordinator, `app-store` and `play` are still being filled in.
+keys with trials, the SurrealDB store, the App Store and Google Play checks and
+the standalone server work. The `native` store coordinator is still being
+filled in.
 
 ```rust
 use g3_payments::{
@@ -39,7 +40,7 @@ ignores expiry.
 | `server` | server | `PaymentsService`, the `Store` trait, webhook and license routes |
 | `stripe` | server | Checkout, subscriptions, billing portal, webhooks |
 | `app-store` | server | App Store Server API and Notifications V2 |
-| `play` | server | Google Play Developer API verification |
+| `play` | server | Google Play Developer API: one-time purchases, subscriptions and real-time developer notifications |
 | `license-server` | server | Issuing, activating and signing licenses |
 | `surreal` | server | The `Store` trait on SurrealDB |
 | `standalone` | server | The `g3-payments-server` binary, below |
