@@ -53,7 +53,7 @@ build.
 
 ```toml
 [dependencies]
-g3-payments = { version = "0.1", features = ["native"] }
+g3-payments = { version = "0.3", features = ["native"] }
 ```
 
 ## The standalone server
