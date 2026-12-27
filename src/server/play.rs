@@ -11,7 +11,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{VerifiedPurchase, VerifyError, env_value, http_client, jwt, now_unix};
+use super::{
+    Standing, StorePurchase, VerifiedPurchase, VerifyError, env_value, http_client, jwt, now_unix,
+};
 use crate::{
     catalog::{Catalog, CatalogProduct, PurchaseKind},
     entitlements::{ProductKey, Provider, PurchaseProof},
@@ -67,6 +69,15 @@ impl PlayConfig {
     }
 }
 
+impl PlayConfig {
+    /// Whether the private key can sign, to find out at start rather than at
+    /// the first purchase.
+    #[cfg(feature = "standalone")]
+    pub(crate) fn has_usable_key(&self) -> bool {
+        jwt::rs256(&serde_json::json!({}), &self.private_key_pem).is_ok()
+    }
+}
+
 /// Verifies Play purchases for one app.
 #[derive(Clone, Debug)]
 pub struct PlayClient {
@@ -116,6 +127,24 @@ impl PlayClient {
             .get(&["purchases", "products", product_id, "tokens", &proof.token])
             .await?;
         verified_purchase(purchase, proof)
+    }
+
+    /// A one-time purchase as Google has it now, paid or not. [`verify`](Self::verify)
+    /// refuses one that is not paid; this says why. Writes nothing.
+    pub async fn one_time(
+        &self,
+        catalog: &Catalog,
+        proof: &PurchaseProof,
+    ) -> Result<StorePurchase, VerifyError> {
+        checked_proof(proof)?;
+        let (product, product_id) = sold(catalog, &proof.product)?;
+        if product.kind != PurchaseKind::OneTime {
+            return Err(VerifyError::Rejected);
+        }
+        let purchase: ProductPurchase = self
+            .get(&["purchases", "products", product_id, "tokens", &proof.token])
+            .await?;
+        store_purchase(purchase, proof)
     }
 
     /// [`verify`](Self::verify) for a subscription, with all Google says.
@@ -290,11 +319,25 @@ fn verified_purchase(
     purchase: ProductPurchase,
     proof: &PurchaseProof,
 ) -> Result<VerifiedPurchase, VerifyError> {
-    // A missing state is not taken as purchased.
-    if purchase.purchase_state != Some(0) {
-        return Err(VerifyError::Rejected);
+    let found = store_purchase(purchase, proof)?;
+    match found.standing {
+        Standing::Paid => Ok(found.purchase),
+        Standing::Pending | Standing::Refunded => Err(VerifyError::Rejected),
     }
-    Ok(VerifiedPurchase {
+}
+
+fn store_purchase(
+    purchase: ProductPurchase,
+    proof: &PurchaseProof,
+) -> Result<StorePurchase, VerifyError> {
+    let standing = match purchase.purchase_state {
+        Some(0) => Standing::Paid,
+        Some(1) => Standing::Refunded,
+        Some(2) => Standing::Pending,
+        // A missing state is not taken as purchased.
+        _ => return Err(VerifyError::Rejected),
+    };
+    let purchase = VerifiedPurchase {
         provider: Provider::PlayStore,
         product: proof.product.clone(),
         id: proof.token.clone(),
@@ -307,7 +350,8 @@ fn verified_purchase(
             .obfuscated_external_account_id
             .filter(|token| !token.is_empty()),
         expires_at_unix: None,
-    })
+    };
+    Ok(StorePurchase { purchase, standing })
 }
 
 /// A subscription's state according to Google.
@@ -557,19 +601,7 @@ impl PlayClient {
         secret: &str,
         body: &[u8],
     ) -> Result<NotificationAction, VerifyError> {
-        use base64::Engine as _;
-
-        let expected = self.config.notification_secret.as_deref();
-        if !expected.is_some_and(|expected| same(expected.as_bytes(), secret.as_bytes())) {
-            return Err(VerifyError::InvalidProof);
-        }
-        let push: PushRequest =
-            serde_json::from_slice(body).map_err(|_| VerifyError::InvalidProof)?;
-        let data = base64::engine::general_purpose::STANDARD
-            .decode(push.message.data)
-            .map_err(|_| VerifyError::InvalidProof)?;
-        let notification: DeveloperNotification =
-            serde_json::from_slice(&data).map_err(|_| VerifyError::InvalidProof)?;
+        let notification = self.notification(secret, body)?;
         if notification.package_name != self.config.package_name {
             return Ok(NotificationAction::Ignore("other_app"));
         }
@@ -583,6 +615,47 @@ impl PlayClient {
         Ok(NotificationAction::Refresh {
             purchase_token: about.purchase_token,
         })
+    }
+
+    /// The token of a one-time purchase that a notification calls voided
+    /// (refunded, or charged back), or `None` when it is about anything else.
+    /// As with [`route_notification`](Self::route_notification), only a reason
+    /// to ask Google, and an `Err` is a delivery to answer with a 400.
+    pub fn voided_one_time(
+        &self,
+        secret: &str,
+        body: &[u8],
+    ) -> Result<Option<String>, VerifyError> {
+        let notification = self.notification(secret, body)?;
+        if notification.package_name != self.config.package_name {
+            return Ok(None);
+        }
+        let voided = notification
+            .voided_purchase_notification
+            .filter(|voided| voided.product_type == Some(2));
+        voided
+            .map(|voided| checked_token(&voided.purchase_token).map(|()| voided.purchase_token))
+            .transpose()
+    }
+
+    /// Opens a push body, once its secret is ours.
+    fn notification(
+        &self,
+        secret: &str,
+        body: &[u8],
+    ) -> Result<DeveloperNotification, VerifyError> {
+        use base64::Engine as _;
+
+        let expected = self.config.notification_secret.as_deref();
+        if !expected.is_some_and(|expected| same(expected.as_bytes(), secret.as_bytes())) {
+            return Err(VerifyError::InvalidProof);
+        }
+        let push: PushRequest =
+            serde_json::from_slice(body).map_err(|_| VerifyError::InvalidProof)?;
+        let data = base64::engine::general_purpose::STANDARD
+            .decode(push.message.data)
+            .map_err(|_| VerifyError::InvalidProof)?;
+        serde_json::from_slice(&data).map_err(|_| VerifyError::InvalidProof)
     }
 }
 

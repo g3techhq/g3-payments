@@ -14,7 +14,9 @@
 use rustls_pki_types::UnixTime;
 use serde::{Deserialize, Serialize};
 
-use super::{VerifiedPurchase, VerifyError, env_value, http_client, jwt, now_unix};
+use super::{
+    Standing, StorePurchase, VerifiedPurchase, VerifyError, env_value, http_client, jwt, now_unix,
+};
 use crate::{
     apple_jws::SignedDataVerifier,
     catalog::{Catalog, CatalogProduct, PurchaseKind},
@@ -164,6 +166,13 @@ impl AppStoreConfig {
         })
     }
 
+    /// Whether the private key can sign, to find out at start rather than at
+    /// the first purchase.
+    #[cfg(feature = "standalone")]
+    pub(crate) fn has_usable_key(&self) -> bool {
+        self.authorization().is_ok()
+    }
+
     fn authorization(&self) -> Result<String, VerifyError> {
         #[derive(Serialize)]
         struct Claims<'a> {
@@ -227,19 +236,24 @@ impl AppStorePurchase {
         if self.revoked_at_unix.is_some() {
             return Err(VerifyError::Rejected);
         }
+        Ok(self.purchase())
+    }
+
+    /// The purchase itself, however it stands.
+    fn purchase(self) -> VerifiedPurchase {
         let aliases = if self.transaction_id == self.original_transaction_id {
             Vec::new()
         } else {
             vec![self.transaction_id]
         };
-        Ok(VerifiedPurchase {
+        VerifiedPurchase {
             provider: Provider::AppStore,
             product: self.product,
             id: self.original_transaction_id,
             aliases,
             account_token: self.account_token,
             expires_at_unix: self.expires_at_unix,
-        })
+        }
     }
 }
 
@@ -279,6 +293,9 @@ fn seconds(milliseconds: i64) -> i64 {
 pub struct AppStoreClient {
     config: AppStoreConfig,
     verifier: SignedDataVerifier,
+    /// Another server than Apple's, in this crate's own tests.
+    #[cfg(test)]
+    api_origin: Option<String>,
 }
 
 impl std::fmt::Debug for AppStoreClient {
@@ -295,12 +312,28 @@ impl AppStoreClient {
         Self {
             config,
             verifier: SignedDataVerifier::apple(),
+            #[cfg(test)]
+            api_origin: None,
         }
     }
 
     #[cfg(test)]
     pub(crate) fn with_verifier(config: AppStoreConfig, verifier: SignedDataVerifier) -> Self {
-        Self { config, verifier }
+        Self {
+            config,
+            verifier,
+            api_origin: None,
+        }
+    }
+
+    /// Against a server that plays Apple.
+    #[cfg(all(test, feature = "standalone"))]
+    pub(crate) fn against(config: AppStoreConfig, origin: &str) -> Self {
+        Self {
+            config,
+            verifier: crate::apple_jws::testing::verifier(),
+            api_origin: Some(origin.into()),
+        }
     }
 
     /// The purchase a device reports, as Apple has it now. The device's signed
@@ -313,6 +346,28 @@ impl AppStoreClient {
     ) -> Result<AppStorePurchase, VerifyError> {
         let purchase = self.submitted(catalog, proof, UnixTime::now())?;
         self.current(catalog, &purchase).await
+    }
+
+    /// A one-time purchase as Apple has it now, refunded or not.
+    /// [`verify`](Self::verify) with the answer in the shape both stores
+    /// share. Writes nothing.
+    pub async fn one_time(
+        &self,
+        catalog: &Catalog,
+        proof: &PurchaseProof,
+    ) -> Result<StorePurchase, VerifyError> {
+        let found = self.verify(catalog, proof).await?;
+        if found.kind != PurchaseKind::OneTime {
+            return Err(VerifyError::Rejected);
+        }
+        let standing = match found.revoked_at_unix {
+            Some(_) => Standing::Refunded,
+            None => Standing::Paid,
+        };
+        Ok(StorePurchase {
+            purchase: found.purchase(),
+            standing,
+        })
     }
 
     /// Checks a device's proof without calling Apple.
@@ -542,7 +597,13 @@ impl AppStoreClient {
     ) -> Result<T, VerifyError> {
         let client = http_client()?;
         let authorization = self.config.authorization()?;
-        for origin in Environment::api_origins(environment) {
+        let origins = Environment::api_origins(environment);
+        #[cfg(test)]
+        let origins = match &self.api_origin {
+            Some(origin) => [origin.as_str(); 2],
+            None => origins,
+        };
+        for origin in origins {
             let response = client
                 .get(format!("{origin}{path}"))
                 .bearer_auth(&authorization)

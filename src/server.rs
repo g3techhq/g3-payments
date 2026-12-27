@@ -56,6 +56,23 @@ pub struct VerifiedPurchase {
     pub expires_at_unix: Option<i64>,
 }
 
+/// A one-time store purchase, and how it stands with its store now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StorePurchase {
+    pub purchase: VerifiedPurchase,
+    pub standing: Standing,
+}
+
+/// Whether a one-time store purchase counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Standing {
+    Paid,
+    /// Not paid yet: cash to hand in, or a parent to ask.
+    Pending,
+    /// Refunded, revoked or cancelled.
+    Refunded,
+}
+
 /// Why a proof did not verify. The messages name the check, never the proof.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VerifyError {

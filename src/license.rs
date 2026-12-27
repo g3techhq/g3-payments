@@ -3,7 +3,9 @@
 //! An app without a server of its own (SkiCut, Tally) sells through
 //! `g3-payments-server`: the buyer pays in Stripe Checkout and gets a license
 //! key; the app activates the key for this machine and keeps the signed
-//! license file it gets back. Until then it runs on a 14-day trial.
+//! license file it gets back. Until then it runs on a 14-day trial. A buyer in
+//! the App Store or Google Play gets a key too ([`LicenseClient::claim`], and
+//! the `native` feature's shop around it).
 //!
 //! - [`file`]: the signed license file, checked offline with the app's
 //!   Ed25519 public key.
@@ -22,7 +24,7 @@ pub mod client;
 pub mod file;
 pub mod state;
 
-pub use client::{ActivateError, CheckOutcome, LicenseClient};
+pub use client::{ActivateError, CheckOutcome, ClaimError, LicenseClient};
 pub use file::{LicenseClaims, LicenseFileError, key_id, normalize_key};
 pub use state::{Access, LicenseState, trial_backup_path};
 

@@ -6,9 +6,9 @@ same entitlement snapshot, so app code asks one question: does this user own
 this product? G3 apps use it, and nothing in it is specific to them.
 
 **Status: early.** The shared types, Apple signed-data checks, Stripe, license
-keys with trials, the SurrealDB store, the App Store and Google Play checks and
-the standalone server work. The `native` store coordinator is still being
-filled in.
+keys with trials, the SurrealDB store, the App Store and Google Play checks,
+license keys for store purchases and the standalone server work. Buying through
+`native` has not met a real App Store or Google Play account yet.
 
 ```rust
 use g3_payments::{
@@ -35,7 +35,7 @@ ignores expiry.
 | --- | --- | --- |
 | (none) | everywhere | `entitlements` and `catalog`: the shared types |
 | `apple-jws` | client and server | Checks Apple's signed data to Apple Root CA - G3 |
-| `native` | iOS, Android | Purchase coordinator over g3-native-plugins' StoreKit and Play Billing |
+| `native` | iOS, Android | Sells a license through StoreKit and Play Billing (g3-native-plugins) and gets its key |
 | `license` | desktop, mobile | Trial clock, offline license check, activation |
 | `server` | server | `PaymentsService`, the `Store` trait, webhook and license routes |
 | `stripe` | server | Checkout, subscriptions, billing portal, webhooks |
@@ -59,7 +59,8 @@ g3-payments = { version = "0.3", features = ["native"] }
 ## The standalone server
 
 `g3-payments-server` sells one-time license keys through Stripe Checkout for
-apps that have no server of their own, and activates and re-checks them. One
+apps that have no server of their own, and activates and re-checks them. It
+also gives a key for a purchase made in the App Store or Google Play. One
 server can sell several apps. It needs SurrealDB 3 and a Stripe account.
 
 ```bash
@@ -97,6 +98,9 @@ Per app, with its id upper-cased and `-` made `_` (`my-app` → `MY_APP`):
 Every setting that is missing is named at once, and the server will not start
 without them.
 
+An app sold in the App Store or Google Play as well has more, described under
+[Store purchases](#store-purchases). Leave them all out for one that is not.
+
 ### Setting up an app
 
 1. `g3-payments-server gen-key` prints a signing seed for the server and the
@@ -123,8 +127,110 @@ without them.
 | `GET /apps/<app>/buy` | Starts Checkout |
 | `GET /apps/<app>/thanks`, `/cancelled` | Checkout's return pages; thanks shows the key |
 | `POST /api/v1/apps/<app>/stripe_webhooks` | Stripe events; unsigned requests get 400 |
-| `POST /api/v1/apps/<app>/licenses/{activate,check,deactivate}` | Used by `LicenseClient` |
+| `POST /api/v1/apps/<app>/app_store_notifications` | App Store Server Notifications V2 |
+| `POST /api/v1/apps/<app>/play_notifications?token=<secret>` | Google Play's real-time developer notifications |
+| `POST /api/v1/apps/<app>/licenses/{activate,check,deactivate,claim}` | Used by `LicenseClient` |
 | `GET /healthz`, `/api/v1/health/ready` | Liveness, and readiness including the database |
+
+## Store purchases
+
+Somebody who buys the app's one-time product in the App Store or Google Play
+gets a license key too, and can enter it on their other devices. The server asks
+Apple or Google about the purchase and answers with its key. The same purchase
+always gives the same key, a refund revokes it, and `<APP>_MACHINE_LIMIT` counts
+the phone like any other device.
+
+### In the app
+
+With the `native` feature, on iOS and in the Google Play build:
+
+```rust
+use g3_payments::{license::LicenseClient, native::{LicenseShop, Outcome}};
+
+static SHOP: LazyLock<LicenseShop> =
+    LazyLock::new(|| LicenseShop::new(LicenseClient::new(PUBLIC_URL, "my-app"), PRODUCT_ID));
+
+// Saves the key and activates it for this phone. The purchase is finished
+// with the store only after an `Ok`.
+async fn keep(key: String) -> Result<(), String> { /* ... */ }
+
+// Once, at launch: purchases that are paid or approved later.
+spawn(SHOP.listen(keep, |result| show(result)));
+
+let price = SHOP.product().await?.map(|product| product.display_price);
+match SHOP.buy(keep).await? {           // or SHOP.restore(keep)
+    Outcome::Licensed { key } => { /* show the key, for other devices */ }
+    Outcome::Pending => { /* not paid yet; `listen` brings the key */ }
+    Outcome::Nothing => { /* the sheet was closed */ }
+}
+```
+
+A step that fails leaves the purchase unfinished, and it is tried again. Google
+Play refunds a purchase that stays unfinished for three days.
+
+Apple does not let an iPhone app unlock itself with a key bought elsewhere
+(guideline 3.1.1), so leave the key field out of the App Store build.
+
+### On the server
+
+Once, for the whole developer account:
+
+| Variable | |
+| --- | --- |
+| `APP_STORE_ISSUER_ID`, `APP_STORE_KEY_ID`, `APP_STORE_PRIVATE_KEY` | The In-App Purchase key below. Write the `.p8` file on one line with `\n` for each line break. |
+| `GOOGLE_PLAY_SERVICE_ACCOUNT_EMAIL`, `GOOGLE_PLAY_PRIVATE_KEY` | The service account below. |
+
+Per app. Set all of a store's, or none:
+
+| Variable | |
+| --- | --- |
+| `<APP>_APP_STORE_PRODUCT_ID` | The product id in App Store Connect. |
+| `<APP>_APP_STORE_BUNDLE_ID` | The app's bundle id. |
+| `<APP>_APP_STORE_APP_APPLE_ID` | Its Apple ID, a number. Optional; when set, a notification must name it. |
+| `<APP>_GOOGLE_PLAY_PRODUCT_ID` | The product id in Play Console. |
+| `<APP>_GOOGLE_PLAY_PACKAGE_NAME` | The app's package name. |
+| `<APP>_GOOGLE_PLAY_NOTIFICATION_SECRET` | A long random text of your own. |
+
+The server does not start with only some of them, or with a private key it
+cannot use.
+
+In **App Store Connect**:
+
+1. In the app, add a *non-consumable* in-app purchase. Leave Family Sharing off,
+   unless each family member should get a key of their own.
+2. Under Users and Access, Integrations, In-App Purchase, make a key. It shows
+   the issuer id and key id, and gives the `.p8` file once.
+3. In the app's App Information, set the App Store Server Notifications address,
+   Version 2, for production and sandbox, to
+   `<PUBLIC_URL>/api/v1/apps/<app>/app_store_notifications`. Refunds revoke
+   nothing without it.
+
+In **Play Console** and Google Cloud:
+
+1. In the app, add a one-time product and activate it.
+2. In Google Cloud, turn on the Google Play Android Developer API and make a
+   service account with a JSON key. Invite its address in Play Console with
+   access to the app's financial data and orders.
+3. In Google Cloud, make a Pub/Sub topic that
+   `google-play-developer-notifications@system.gserviceaccount.com` may publish
+   to, with a push subscription to
+   `<PUBLIC_URL>/api/v1/apps/<app>/play_notifications?token=<the secret>`. Name
+   the topic in Play Console under Monetization setup, and choose voided
+   purchases and one-time products as well as subscriptions.
+
+A purchase in Apple's sandbox or TestFlight, or by a Google Play license tester,
+costs nothing and gets a working key too, because App Review buys that way.
+
+### Why a claim gets no key
+
+| Code | Status | |
+| --- | --- | --- |
+| `not_sold_here` | 404 | The server has no settings for this app in that store. |
+| `wrong_product` | 400 | A purchase of something else. |
+| `invalid_purchase` | 400 | The store knows no such purchase for this app. |
+| `not_paid` | 409 | Pending. Ask again once it is paid. |
+| `revoked` | 403 | Refunded. |
+| `unavailable` | 503 | The store or the database failed. Try again. |
 
 ## License
 

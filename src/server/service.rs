@@ -6,7 +6,7 @@
 //! mounts [`routes`](super::routes) for the webhooks that need no session.
 
 use super::{
-    VerifiedPurchase, VerifyError, now_unix,
+    StorePurchase, VerifiedPurchase, VerifyError, now_unix,
     store::{PurchaseRecord, Store, StoreError},
 };
 #[cfg(feature = "play")]
@@ -19,7 +19,10 @@ use crate::{
 #[cfg(feature = "app-store")]
 use super::app_store::{AppStoreClient, AppStorePurchase, NotificationAction};
 #[cfg(feature = "play")]
-use super::play::{self, PlayClient, PlaySubscription};
+use super::{
+    Standing,
+    play::{self, PlayClient, PlaySubscription},
+};
 #[cfg(feature = "stripe")]
 use super::{
     store::SubscriptionChange,
@@ -246,6 +249,33 @@ impl<S: Store> PaymentsService<S> {
         }
     }
 
+    /// Looks a one-time store purchase up with its store, paid or not.
+    /// Writes nothing: the caller decides whose it is.
+    pub async fn one_time_purchase(
+        &self,
+        proof: &PurchaseProof,
+    ) -> Result<StorePurchase, PaymentsError> {
+        match proof.provider {
+            #[cfg(feature = "app-store")]
+            Provider::AppStore => {
+                let client = self
+                    .app_store
+                    .as_ref()
+                    .ok_or(PaymentsError::NotConfigured(Provider::AppStore))?;
+                Ok(client.one_time(&self.catalog, proof).await?)
+            }
+            #[cfg(feature = "play")]
+            Provider::PlayStore => {
+                let client = self
+                    .play
+                    .as_ref()
+                    .ok_or(PaymentsError::NotConfigured(Provider::PlayStore))?;
+                Ok(client.one_time(&self.catalog, proof).await?)
+            }
+            provider => Err(PaymentsError::NotConfigured(provider)),
+        }
+    }
+
     /// A Stripe Checkout Session for `request`.
     #[cfg(feature = "stripe")]
     pub async fn checkout(
@@ -418,6 +448,11 @@ impl<S: Store> PaymentsService<S> {
             .play
             .as_ref()
             .ok_or_else(|| WebhookFailure::Retry("Google Play is not configured".into()))?;
+        match client.voided_one_time(secret, body) {
+            Ok(Some(token)) => return self.refresh_play_one_time(client, &token).await,
+            Ok(None) => {}
+            Err(_) => return Err(WebhookFailure::Rejected),
+        }
         let token = match client.route_notification(secret, body) {
             Ok(play::NotificationAction::Refresh { purchase_token }) => purchase_token,
             Ok(play::NotificationAction::Ignore(reason)) => {
@@ -455,6 +490,55 @@ impl<S: Store> PaymentsService<S> {
             self.acknowledge(&subscription).await;
         }
         Ok(outcome)
+    }
+
+    /// Asks Google about a one-time purchase it called voided, and revokes it
+    /// if Google no longer counts it as bought. A refund that lets the buyer
+    /// keep the product leaves it bought, and changes nothing here.
+    async fn refresh_play_one_time(
+        &self,
+        client: &PlayClient,
+        token: &str,
+    ) -> Result<WebhookOutcome, WebhookFailure> {
+        let owner = self.store.owner_of(Provider::PlayStore, token).await?;
+        if owner.is_none() {
+            return Ok(WebhookOutcome::Unlinked);
+        }
+        // The notification names no product, and Google is asked by product.
+        let sold =
+            self.catalog.products().iter().filter(|product| {
+                product.kind == PurchaseKind::OneTime && product.play_id.is_some()
+            });
+        let mut asked = false;
+        for product in sold {
+            asked = true;
+            let proof = PurchaseProof {
+                provider: Provider::PlayStore,
+                product: product.key.clone(),
+                token: token.to_string(),
+                transaction_id: token.to_string(),
+            };
+            match client.one_time(&self.catalog, &proof).await {
+                Ok(found) if found.standing == Standing::Refunded => break,
+                Ok(_) => return Ok(WebhookOutcome::Ignored("still_bought")),
+                Err(VerifyError::NotFound) => {}
+                Err(error) => return Err(WebhookFailure::Retry(error.to_string())),
+            }
+        }
+        if !asked {
+            return Ok(WebhookOutcome::Ignored("other_product"));
+        }
+        // Cancelled, or gone from every product Google was asked about.
+        self.store
+            .update(
+                Provider::PlayStore,
+                token,
+                EntitlementStatus::Revoked,
+                None,
+                now_unix(),
+            )
+            .await?;
+        Ok(WebhookOutcome::Handled)
     }
 
     /// Brings `owner`'s Google Play subscription up to date, for a

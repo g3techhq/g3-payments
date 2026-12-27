@@ -33,7 +33,9 @@ reqwest = { version = "0.13", default-features = false, features = ["json", "for
 ring = { version = "0.17.14", optional = true }
 # server: the webhook routes, for the axum an app's Dioxus server runs on.
 axum = { version = "0.8.9", default-features = false, optional = true }
-# stripe: the pause between retries. standalone: the runtime.
+# native: StoreKit and Play Billing.
+g3-native-plugins = { version = "0.7", default-features = false, features = ["in-app-purchases"], optional = true }
+# stripe and native: the pause between retries. standalone: the runtime.
 tokio = { version = "1.42", default-features = false, features = ["time"], optional = true }
 
 # surreal: the Store on SurrealDB, the version every g3 app pins.
@@ -42,8 +44,9 @@ surrealdb-types = { version = "=4.1.2", optional = true }
 # Kept on the same release as surrealdb-types.
 surrealdb-types-derive = { version = "=4.1.2", optional = true }
 
-# standalone: the g3-payments-server binary. surreal: names its queries in
-# traces (src/traced.rs).
+# standalone: the g3-payments-server binary. license-server: why a store
+# purchase could not be looked up. surreal: names its queries in traces
+# (src/traced.rs).
 tracing = { version = "0.1", optional = true }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "ansi"], optional = true }
 
@@ -84,9 +87,9 @@ default = []
 # server notifications) to Apple Root CA - G3. Pure Rust, so a phone can check
 # a StoreKit purchase without a server.
 apple-jws = ["dep:base64", "dep:getrandom", "dep:rustls-pki-types", "dep:serde_json", "dep:webpki"]
-# Client, iOS and Android: the purchase coordinator over g3-native-plugins'
-# StoreKit and Play Billing, pending-receipt checkpoints, and restore.
-native = []
+# Client, iOS and Android: selling a license through g3-native-plugins'
+# StoreKit and Play Billing, and turning the purchase into a license key.
+native = ["license", "dep:g3-native-plugins", "dep:tokio", "tokio/sync"]
 # Client, desktop and mobile: the trial clock, the offline license check, and
 # license activation. Signatures on ring, requests over reqwest on ring's TLS.
 license = ["dep:base64", "dep:getrandom", "dep:reqwest", "dep:ring", "dep:rustls", "dep:serde_json", "dep:webpki-root-certs"]
@@ -100,12 +103,13 @@ app-store = ["server", "apple-jws"]
 # Google Play Developer API verification.
 play = ["server"]
 # Issuing license keys, machine-limited activation, and signing licenses.
-license-server = ["server", "license", "axum/json"]
+license-server = ["server", "license", "axum/json", "dep:tracing"]
 # The Store trait implemented on SurrealDB.
 surreal = ["server", "dep:surrealdb", "dep:surrealdb-types", "dep:surrealdb-types-derive", "dep:tracing"]
-# The g3-payments-server binary: Stripe Checkout and license keys for apps
-# that have no server of their own, several apps per process.
-standalone = ["license-server", "stripe", "surreal", "dep:tokio", "tokio/rt-multi-thread", "tokio/macros", "tokio/net", "tokio/signal", "axum/http1", "axum/tokio", "axum/json", "axum/query", "dep:tracing", "dep:tracing-subscriber"]
+# The g3-payments-server binary: Stripe Checkout, App Store and Google Play
+# purchases, and license keys for apps that have no server of their own,
+# several apps per process.
+standalone = ["license-server", "stripe", "app-store", "play", "surreal", "dep:tokio", "tokio/rt-multi-thread", "tokio/macros", "tokio/net", "tokio/signal", "axum/http1", "axum/tokio", "axum/json", "axum/query", "dep:tracing", "dep:tracing-subscriber"]
 
 [[bin]]
 name = "g3-payments-server"

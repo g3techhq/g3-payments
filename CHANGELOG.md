@@ -6,6 +6,29 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- License keys for App Store and Google Play purchases. `POST
+  /api/v1/apps/{app}/licenses/claim` (`LicenseApp::claim`,
+  `LicenseClient::claim`) checks a one-time purchase with its store and answers
+  with its key, the same one each time. The key works on the buyer's other
+  devices, and a refund revokes it.
+- `native`: `LicenseShop` sells an app's license through the phone's own store:
+  its price, buying, restoring, and purchases that settle later. The purchase is
+  finished with the store only after the app has kept the key. The feature now
+  brings `license` and g3-native-plugins.
+- `g3-payments-server`: optional App Store and Google Play settings for each app
+  (README, "Store purchases"), and the routes `app_store_notifications` and
+  `play_notifications` for each app. Nothing changes for a server without them.
+- `server`: `PaymentsService::one_time_purchase`, `AppStoreClient::one_time` and
+  `PlayClient::one_time` say whether a one-time purchase is paid, pending or
+  refunded.
+
+### Fixed
+
+- `play`: a refunded one-time purchase is revoked when Google Play says it was
+  voided. Only subscriptions were before.
+
 ## [0.3.0] - 2026-12-25
 
 ### Added

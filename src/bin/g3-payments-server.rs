@@ -108,6 +108,7 @@ async fn migrate() -> Result<(), String> {
 
 async fn serve() -> Result<(), String> {
     let config = Config::from_env()?;
+    let stores = config.stores_from_env()?;
     let db = connect().await?;
     // On g3-platform `migrate start` loads the schema, and the server's own
     // user may not define tables; elsewhere this saves a step.
@@ -116,7 +117,11 @@ async fn serve() -> Result<(), String> {
     }
     let port = config.port;
     let apps: Vec<String> = config.apps.iter().map(|app| app.id.clone()).collect();
-    let router = Server::new(&config, db)?.router();
+    for (app, stores) in &stores {
+        let (app_store, play) = (stores.app_store.is_some(), stores.play.is_some());
+        tracing::info!(%app, app_store, play, "sold_in_app_stores");
+    }
+    let router = Server::with_stores(&config, &stores, db)?.router();
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", port))
         .await
         .map_err(|error| format!("listen on {port}: {error}"))?;

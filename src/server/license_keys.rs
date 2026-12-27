@@ -6,19 +6,26 @@
 //! made for the key (`client_reference_id`), so the [`Store`] holds the
 //! purchase under the key, and a refund revokes it like any other purchase.
 //! Activations are kept per key in [`Activations`].
+//!
+//! A purchase made in the App Store or Google Play gets its key afterwards:
+//! [`LicenseApp::claim`] asks the store about the purchase and answers with
+//! the key it is recorded under, always the same one for the same purchase.
 
 use std::{collections::BTreeMap, future::Future, sync::Mutex};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
-use ring::signature::{Ed25519KeyPair, KeyPair};
+use ring::{
+    hmac,
+    signature::{Ed25519KeyPair, KeyPair},
+};
 
 use super::{
-    now_unix,
-    service::PaymentsService,
-    store::{Store, StoreError},
+    Standing, VerifyError, now_unix,
+    service::{PaymentsError, PaymentsService},
+    store::{PurchaseRecord, Store, StoreError},
 };
 use crate::{
-    entitlements::{EntitlementStatus, ProductKey},
+    entitlements::{EntitlementStatus, ProductKey, Provider, PurchaseProof},
     license::{
         client::wire,
         file::{CLAIMS_VERSION, LicenseClaims, key_id, normalize_key},
@@ -29,6 +36,8 @@ use crate::{
 pub struct LicenseSigner {
     pair: Ed25519KeyPair,
     public: String,
+    /// Makes the keys of store purchases, from the same seed.
+    purchases: hmac::Key,
 }
 
 impl std::fmt::Debug for LicenseSigner {
@@ -48,12 +57,26 @@ impl LicenseSigner {
         let pair = Ed25519KeyPair::from_seed_unchecked(&bytes)
             .map_err(|_| "the license signing key must be 32 bytes".to_string())?;
         let public = STANDARD.encode(pair.public_key().as_ref());
-        Ok(Self { pair, public })
+        let purchases = hmac::Key::new(hmac::HMAC_SHA256, &bytes);
+        Ok(Self {
+            pair,
+            public,
+            purchases,
+        })
     }
 
     /// The public key an app ships, base64.
     pub fn public_key(&self) -> &str {
         &self.public
+    }
+
+    /// The license key for a purchase made in an app store. It follows from
+    /// the purchase and this app's seed, so two requests at once cannot make
+    /// two keys for one purchase, and nobody without the seed can guess it.
+    fn key_for(&self, app: &str, store: &str, purchase: &str) -> String {
+        let message = format!("store purchase\n{app}\n{store}\n{purchase}");
+        let tag = hmac::sign(&self.purchases, message.as_bytes());
+        written_key(app, tag.as_ref())
     }
 
     /// The license file for `claims`.
@@ -73,10 +96,15 @@ pub fn generate_seed() -> String {
 /// A new license key: the app's prefix and 100 random bits in four groups of
 /// five Crockford base32 characters, such as `TALLY-8F3KQ-2M9XA-...`.
 pub fn generate_key(prefix: &str) -> String {
+    written_key(prefix, &random_bytes::<20>())
+}
+
+/// A key's written form, from five bits of each of the first 20 `bytes`.
+fn written_key(prefix: &str, bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
-    let bytes = random_bytes::<20>();
     let chars: Vec<char> = bytes
         .iter()
+        .take(20)
         .map(|byte| ALPHABET[(*byte & 31) as usize] as char)
         .collect();
     let groups: Vec<String> = chars
@@ -219,6 +247,65 @@ impl From<StoreError> for Refusal {
     }
 }
 
+/// Why a store purchase got no key. Each maps to a [`wire`] error code.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClaimRefusal {
+    /// This server does not sell the app in that store.
+    NotSoldHere,
+    /// A purchase of something else than the app's license.
+    WrongProduct,
+    /// The store does not confirm the purchase: malformed, made up, or
+    /// another app's.
+    InvalidPurchase,
+    /// Not paid yet.
+    NotPaid,
+    /// Refunded or revoked.
+    Revoked,
+    /// The store, the database or this server's store settings failed. Worth
+    /// trying again.
+    Unavailable(String),
+}
+
+impl ClaimRefusal {
+    /// The HTTP status and JSON body to answer with.
+    pub fn answer(&self) -> (u16, wire::ErrorResponse) {
+        let (status, error) = match self {
+            Self::NotSoldHere => (404, wire::NOT_SOLD_HERE),
+            Self::WrongProduct => (400, wire::WRONG_PRODUCT),
+            Self::InvalidPurchase => (400, wire::INVALID_PURCHASE),
+            Self::NotPaid => (409, wire::NOT_PAID),
+            Self::Revoked => (403, wire::REVOKED),
+            Self::Unavailable(_) => (503, "unavailable"),
+        };
+        (
+            status,
+            wire::ErrorResponse {
+                error: error.into(),
+                limit: None,
+            },
+        )
+    }
+}
+
+impl From<StoreError> for ClaimRefusal {
+    fn from(error: StoreError) -> Self {
+        Self::Unavailable(error.to_string())
+    }
+}
+
+impl From<PaymentsError> for ClaimRefusal {
+    fn from(error: PaymentsError) -> Self {
+        match error {
+            PaymentsError::NotConfigured(_) => Self::NotSoldHere,
+            PaymentsError::Verify(VerifyError::UnknownProduct) => Self::WrongProduct,
+            PaymentsError::Verify(
+                VerifyError::InvalidProof | VerifyError::NotFound | VerifyError::Rejected,
+            ) => Self::InvalidPurchase,
+            error => Self::Unavailable(error.to_string()),
+        }
+    }
+}
+
 /// One app on a license server.
 pub struct LicenseApp<S, A> {
     /// The app's id in URLs and license files, such as `tally`.
@@ -243,6 +330,91 @@ impl<S: Store, A: Activations> LicenseApp<S, A> {
             Some(item) if item.status == EntitlementStatus::Active => Ok(true),
             Some(_) => Ok(false),
             None => Err(Refusal::UnknownKey),
+        }
+    }
+
+    /// The key for a purchase made in an app store, once the store confirms
+    /// it. The purchase is recorded under the key, so the key activates like
+    /// a bought one and a refund revokes it. Asked again, for the same
+    /// purchase from any phone, the answer is the same key.
+    pub async fn claim(&self, request: &wire::ClaimRequest) -> Result<String, ClaimRefusal> {
+        let sold = self.service.catalog().get(&self.product);
+        let (store, product_id) = match request.store {
+            Provider::AppStore => (
+                "app_store",
+                sold.and_then(|sold| sold.app_store_id.as_ref()),
+            ),
+            Provider::PlayStore => ("play_store", sold.and_then(|sold| sold.play_id.as_ref())),
+            _ => return Err(ClaimRefusal::NotSoldHere),
+        };
+        match product_id {
+            None => return Err(ClaimRefusal::NotSoldHere),
+            Some(id) if *id != request.product_id => return Err(ClaimRefusal::WrongProduct),
+            Some(_) => {}
+        }
+        let proof = PurchaseProof {
+            provider: request.store,
+            product: self.product.clone(),
+            token: request.token.clone(),
+            transaction_id: request.transaction_id.clone(),
+        };
+        let found = self.service.one_time_purchase(&proof).await?;
+        let (purchase, now) = (found.purchase, now_unix());
+        let mut held = None;
+        for id in std::iter::once(&purchase.id).chain(&purchase.aliases) {
+            if held.is_none() {
+                held = self.service.store().owner_of(request.store, id).await?;
+            }
+        }
+        match found.standing {
+            Standing::Paid => {}
+            Standing::Pending => return Err(ClaimRefusal::NotPaid),
+            Standing::Refunded => {
+                // In case the store's own notification never came.
+                if held.is_some() {
+                    self.service
+                        .store()
+                        .update(
+                            request.store,
+                            &purchase.id,
+                            EntitlementStatus::Revoked,
+                            None,
+                            now,
+                        )
+                        .await?;
+                }
+                return Err(ClaimRefusal::Revoked);
+            }
+        }
+        let first = held.is_none();
+        let key = held.unwrap_or_else(|| self.signer.key_for(&self.id, store, &purchase.id));
+        let recorded = self
+            .service
+            .store()
+            .record(
+                &key,
+                PurchaseRecord {
+                    provider: request.store,
+                    product: self.product.clone(),
+                    id: purchase.id.clone(),
+                    aliases: purchase.aliases,
+                    status: EntitlementStatus::Active,
+                    expires_at_unix: None,
+                    event_created: now,
+                },
+            )
+            .await;
+        match recorded {
+            Ok(()) => Ok(key),
+            // Another request may have recorded it in the same moment: its
+            // key is the purchase's key.
+            Err(error) if first => self
+                .service
+                .store()
+                .owner_of(request.store, &purchase.id)
+                .await?
+                .ok_or_else(|| error.into()),
+            Err(error) => Err(error.into()),
         }
     }
 
@@ -309,7 +481,7 @@ impl<S: Store, A: Activations> LicenseApp<S, A> {
 }
 
 /// The license routes for several apps, to mount under `/api/v1`:
-/// `POST /apps/{app}/licenses/{activate,check,deactivate}`.
+/// `POST /apps/{app}/licenses/{activate,check,deactivate,claim}`.
 pub fn routes<S: Store + 'static, A: Activations + 'static>(
     apps: std::sync::Arc<BTreeMap<String, LicenseApp<S, A>>>,
 ) -> axum::Router {
@@ -322,8 +494,7 @@ pub fn routes<S: Store + 'static, A: Activations + 'static>(
     };
     type Apps<S, A> = std::sync::Arc<BTreeMap<String, LicenseApp<S, A>>>;
 
-    fn refused(refusal: Refusal) -> Response {
-        let (status, body) = refusal.answer();
+    fn refused((status, body): (u16, wire::ErrorResponse)) -> Response {
         (
             StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
             Json(body),
@@ -341,7 +512,25 @@ pub fn routes<S: Store + 'static, A: Activations + 'static>(
         };
         match app.activate(&request).await {
             Ok(license) => Json(wire::ActivateResponse { license }).into_response(),
-            Err(refusal) => refused(refusal),
+            Err(refusal) => refused(refusal.answer()),
+        }
+    }
+
+    async fn claim<S: Store + 'static, A: Activations + 'static>(
+        State(apps): State<Apps<S, A>>,
+        Path(app): Path<String>,
+        Json(request): Json<wire::ClaimRequest>,
+    ) -> Response {
+        let Some(app) = apps.get(&app) else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        match app.claim(&request).await {
+            Ok(key) => Json(wire::ClaimResponse { key }).into_response(),
+            Err(refusal) => {
+                // Somebody paid and got nothing: say why, never with what.
+                tracing::warn!(app = %app.id, store = ?request.store, ?refusal, "claim_refused");
+                refused(refusal.answer())
+            }
         }
     }
 
@@ -358,7 +547,7 @@ pub fn routes<S: Store + 'static, A: Activations + 'static>(
                 status: status.into(),
             })
             .into_response(),
-            Err(refusal) => refused(refusal),
+            Err(refusal) => refused(refusal.answer()),
         }
     }
 
@@ -372,7 +561,7 @@ pub fn routes<S: Store + 'static, A: Activations + 'static>(
         };
         match app.deactivate(&request).await {
             Ok(()) => Json(serde_json::json!({})).into_response(),
-            Err(refusal) => refused(refusal),
+            Err(refusal) => refused(refusal.answer()),
         }
     }
 
@@ -380,7 +569,35 @@ pub fn routes<S: Store + 'static, A: Activations + 'static>(
         .route("/apps/{app}/licenses/activate", post(activate::<S, A>))
         .route("/apps/{app}/licenses/check", post(check::<S, A>))
         .route("/apps/{app}/licenses/deactivate", post(deactivate::<S, A>))
+        .route("/apps/{app}/licenses/claim", post(claim::<S, A>))
         .with_state(apps)
+}
+
+/// An app that is sold in Google Play too, for this crate's tests.
+#[cfg(all(test, feature = "play"))]
+pub(crate) mod testing {
+    use super::*;
+    use crate::{
+        catalog::{Catalog, CatalogProduct, PurchaseKind},
+        server::{play::testing::Google, store::MemoryStore},
+    };
+
+    pub(crate) fn sold_app(google: &Google) -> LicenseApp<MemoryStore, MemoryActivations> {
+        let sold = CatalogProduct::new("tally_full", PurchaseKind::OneTime)
+            .stripe_price("price_tally")
+            .store_id("com.example.tally.full");
+        let catalog = Catalog::new(vec![sold]).unwrap();
+        LicenseApp {
+            id: "tally".into(),
+            name: "Tally".into(),
+            product: ProductKey::new("tally_full"),
+            machine_limit: 2,
+            signer: LicenseSigner::from_seed(&STANDARD.encode([7u8; 32])).unwrap(),
+            service: PaymentsService::new(catalog, MemoryStore::default())
+                .with_play(google.client()),
+            activations: MemoryActivations::default(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -522,5 +739,207 @@ mod tests {
             (status, body.error.as_str(), body.limit),
             (409, wire::MACHINE_LIMIT, Some(3))
         );
+    }
+
+    #[tokio::test]
+    async fn an_app_sold_only_on_the_web_gives_no_key_for_a_store_purchase() {
+        let app = app(2);
+        for store in [Provider::AppStore, Provider::PlayStore, Provider::Stripe] {
+            let request = wire::ClaimRequest {
+                store,
+                product_id: "tally_full".into(),
+                token: "one".into(),
+                transaction_id: "one".into(),
+            };
+            let refusal = app.claim(&request).await.unwrap_err();
+            assert_eq!(refusal, ClaimRefusal::NotSoldHere);
+            let (status, body) = refusal.answer();
+            assert_eq!((status, body.error.as_str()), (404, wire::NOT_SOLD_HERE));
+        }
+    }
+
+    #[test]
+    fn a_store_purchase_has_one_key_that_says_nothing_about_it() {
+        let signer = |seed: u8| LicenseSigner::from_seed(&STANDARD.encode([seed; 32])).unwrap();
+        let key = signer(7).key_for("tally", "play_store", "one");
+        assert_eq!(key, signer(7).key_for("tally", "play_store", "one"));
+        assert_eq!(key.len(), generate_key("tally").len());
+        assert_eq!(normalize_key(&key), key);
+        for other in [
+            signer(8).key_for("tally", "play_store", "one"),
+            signer(7).key_for("skicut", "play_store", "one"),
+            signer(7).key_for("tally", "app_store", "one"),
+            signer(7).key_for("tally", "play_store", "two"),
+        ] {
+            assert_ne!(key[key.len() - 23..], other[other.len() - 23..]);
+        }
+    }
+
+    #[cfg(feature = "play")]
+    mod google_play {
+        use super::{super::testing::sold_app, *};
+        use crate::server::{
+            play::testing::{Google, push},
+            service::WebhookOutcome,
+        };
+
+        const PRODUCT: &str = "com.example.tally.full";
+
+        fn claim(token: &str) -> wire::ClaimRequest {
+            wire::ClaimRequest {
+                store: Provider::PlayStore,
+                product_id: PRODUCT.into(),
+                token: token.into(),
+                transaction_id: token.into(),
+            }
+        }
+
+        /// 0 bought, 1 cancelled or refunded, 2 not paid yet.
+        fn says(google: &Google, state: i32) {
+            *google.says.lock().unwrap() = (
+                200,
+                serde_json::json!({ "purchaseState": state, "orderId": "GPA.1" }),
+            );
+        }
+
+        fn voided(token: &str) -> Vec<u8> {
+            push(serde_json::json!({
+                "packageName": "com.example.game",
+                "voidedPurchaseNotification": { "purchaseToken": token, "orderId": "GPA.1", "productType": 2, "refundType": 1 }
+            }))
+        }
+
+        #[tokio::test]
+        async fn a_purchase_gives_the_same_key_each_time_and_it_activates() {
+            let google = Google::start().await;
+            says(&google, 0);
+            let app = sold_app(&google);
+            let key = app.claim(&claim("one")).await.unwrap();
+            assert_eq!(app.claim(&claim("one")).await, Ok(key.clone()));
+            assert_eq!(
+                google.asked()[0],
+                format!(
+                    "GET /androidpublisher/v3/applications/com.example.game/purchases/products/{PRODUCT}/tokens/one"
+                )
+            );
+            app.activate(&activation(&key, "phone")).await.unwrap();
+            app.activate(&activation(&key, "laptop")).await.unwrap();
+            assert_eq!(
+                app.activate(&activation(&key, "tablet")).await,
+                Err(Refusal::MachineLimit(2))
+            );
+
+            let snapshot = app.service.store().snapshot(&key).await.unwrap();
+            let item = &snapshot.items[&app.product];
+            assert_eq!(item.provider, Provider::PlayStore);
+
+            // Another purchase, another key.
+            *google.says.lock().unwrap() = (
+                200,
+                serde_json::json!({ "purchaseState": 0, "orderId": "GPA.2" }),
+            );
+            assert_ne!(app.claim(&claim("two")).await, Ok(key));
+        }
+
+        #[tokio::test]
+        async fn a_key_the_purchase_already_has_is_kept() {
+            let google = Google::start().await;
+            says(&google, 0);
+            let app = sold_app(&google);
+            let record = PurchaseRecord {
+                provider: Provider::PlayStore,
+                product: app.product.clone(),
+                id: "one".into(),
+                aliases: Vec::new(),
+                status: EntitlementStatus::Active,
+                expires_at_unix: None,
+                event_created: 1,
+            };
+            let store = app.service.store();
+            store.record("TALLY-FROM-SUPPORT", record).await.unwrap();
+            assert_eq!(
+                app.claim(&claim("one")).await,
+                Ok("TALLY-FROM-SUPPORT".into())
+            );
+        }
+
+        #[tokio::test]
+        async fn two_claims_at_once_give_one_key() {
+            let google = Google::start().await;
+            says(&google, 0);
+            let app = sold_app(&google);
+            let request = claim("one");
+            let (first, second) = tokio::join!(app.claim(&request), app.claim(&request));
+            assert_eq!(first.unwrap(), second.unwrap());
+        }
+
+        #[tokio::test]
+        async fn what_google_does_not_confirm_gets_no_key() {
+            let google = Google::start().await;
+            let app = sold_app(&google);
+            let mut other = claim("one");
+            other.product_id = "com.example.tally.tip".into();
+            assert_eq!(app.claim(&other).await, Err(ClaimRefusal::WrongProduct));
+            assert!(google.asked().is_empty());
+
+            // Google knows no such purchase in this app's package.
+            let refused = app.claim(&claim("one")).await;
+            assert_eq!(refused, Err(ClaimRefusal::InvalidPurchase));
+            says(&google, 2);
+            let unpaid = app.claim(&claim("one")).await;
+            assert_eq!(unpaid, Err(ClaimRefusal::NotPaid));
+            says(&google, 1);
+            let refunded = app.claim(&claim("one")).await;
+            assert_eq!(refunded, Err(ClaimRefusal::Revoked));
+            *google.says.lock().unwrap() = (500, serde_json::json!({}));
+            assert!(matches!(
+                app.claim(&claim("one")).await,
+                Err(ClaimRefusal::Unavailable(_))
+            ));
+            let nobody = app.service.store();
+            assert_eq!(nobody.owner_of(Provider::PlayStore, "one").await, Ok(None));
+        }
+
+        #[tokio::test]
+        async fn a_refund_revokes_the_key_and_a_claim_notices_one_that_was_missed() {
+            let google = Google::start().await;
+            says(&google, 0);
+            let app = sold_app(&google);
+            let key = app.claim(&claim("one")).await.unwrap();
+            app.activate(&activation(&key, "phone")).await.unwrap();
+
+            // Refunded, but the buyer may keep it: Google still says bought.
+            let told = |body: Vec<u8>| {
+                let service = &app.service;
+                async move { service.handle_play_notification("our-secret", &body).await }
+            };
+            assert_eq!(
+                told(voided("one")).await,
+                Ok(WebhookOutcome::Ignored("still_bought"))
+            );
+            assert_eq!(app.check(&machine(&key, "phone")).await, Ok("active"));
+
+            says(&google, 1);
+            assert_eq!(told(voided("one")).await, Ok(WebhookOutcome::Handled));
+            assert_eq!(app.check(&machine(&key, "phone")).await, Ok("revoked"));
+            assert_eq!(told(voided("two")).await, Ok(WebhookOutcome::Unlinked));
+
+            let another = |state: i32| {
+                *google.says.lock().unwrap() = (
+                    200,
+                    serde_json::json!({ "purchaseState": state, "orderId": "GPA.2" }),
+                );
+            };
+            another(0);
+            let missed = app.claim(&claim("two")).await.unwrap();
+            assert_ne!(missed, key);
+            another(1);
+            let refused = app.claim(&claim("two")).await;
+            assert_eq!(refused, Err(ClaimRefusal::Revoked));
+            assert_eq!(
+                app.activate(&activation(&missed, "phone")).await,
+                Err(Refusal::Revoked)
+            );
+        }
     }
 }

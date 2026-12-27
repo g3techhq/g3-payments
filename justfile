@@ -38,6 +38,7 @@ check:
     cargo check --target wasm32-unknown-unknown
     cargo check --target wasm32-unknown-unknown --features apple-jws
     cargo check --target wasm32-unknown-unknown --features license
+    cargo check --target wasm32-unknown-unknown --features native
 
 lint:
     cargo clippy --all-targets --no-deps --all-features

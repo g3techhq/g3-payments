@@ -1,5 +1,6 @@
-//! `g3-payments-server`: Stripe Checkout and license keys for apps with no
-//! server of their own, several apps per process (feature `standalone`).
+//! `g3-payments-server`: Stripe Checkout, App Store and Google Play purchases,
+//! and license keys for apps with no server of their own, several apps per
+//! process (feature `standalone`).
 //!
 //! Configured from the environment, so it fits the same settings files as
 //! the other g3 servers:
@@ -23,9 +24,30 @@
 //! | `<APP>_LICENSE_SIGNING_KEY` | the Ed25519 seed, from `g3-payments-server gen-key` |
 //! | `<APP>_MACHINE_LIMIT` | machines per key (default 3) |
 //!
+//! An app sold in the App Store or Google Play too gives those buyers a key
+//! as well. Set all of a store's settings for an app, or none of them. The
+//! account's own, once for every app:
+//!
+//! | Variable | |
+//! | --- | --- |
+//! | `APP_STORE_ISSUER_ID`, `APP_STORE_KEY_ID`, `APP_STORE_PRIVATE_KEY` | an In-App Purchase key from App Store Connect |
+//! | `GOOGLE_PLAY_SERVICE_ACCOUNT_EMAIL`, `GOOGLE_PLAY_PRIVATE_KEY` | a service account with access in Play Console |
+//!
+//! and each app's:
+//!
+//! | Variable | |
+//! | --- | --- |
+//! | `<APP>_APP_STORE_PRODUCT_ID` | its non-consumable product |
+//! | `<APP>_APP_STORE_BUNDLE_ID` | its bundle id |
+//! | `<APP>_APP_STORE_APP_APPLE_ID` | its Apple ID, a number (optional: checked on notifications when set) |
+//! | `<APP>_GOOGLE_PLAY_PRODUCT_ID` | its one-time product |
+//! | `<APP>_GOOGLE_PLAY_PACKAGE_NAME` | its package name |
+//! | `<APP>_GOOGLE_PLAY_NOTIFICATION_SECRET` | what its notification address ends in |
+//!
 //! Routes: `GET /healthz`; `GET /apps/{app}/buy` (starts Checkout for a new
 //! key), `GET /apps/{app}/thanks` (shows the key once paid); `POST
-//! /api/v1/apps/{app}/stripe_webhooks`; and the license routes of
+//! /api/v1/apps/{app}/stripe_webhooks`, `/app_store_notifications` and
+//! `/play_notifications?token=<secret>`; and the license routes of
 //! [`license_keys::routes`](super::license_keys::routes).
 
 use std::{collections::BTreeMap, sync::Arc};
@@ -33,15 +55,17 @@ use std::{collections::BTreeMap, sync::Arc};
 use axum::{
     Router,
     body::Bytes,
-    extract::{Path, Query, State},
+    extract::{Path, Query, RawQuery, State},
     http::{HeaderMap, StatusCode, header},
     response::{Html, IntoResponse, Redirect, Response},
     routing::{get, post},
 };
 
 use super::{
+    app_store::{AppStoreClient, AppStoreConfig},
     license_keys::{self, LicenseApp, LicenseSigner, generate_key},
-    service::{PaymentsService, WebhookFailure},
+    play::{self, PlayClient, PlayConfig},
+    service::{PaymentsService, WebhookFailure, WebhookOutcome},
     stripe::{CheckoutRequest, StripeClient, StripeConfig},
     surreal::SurrealStore,
 };
@@ -84,11 +108,60 @@ pub struct Config {
     pub apps: Vec<AppConfig>,
 }
 
+/// The app stores one app is sold in, besides Stripe.
+#[derive(Clone, Debug, Default)]
+pub struct AppStores {
+    pub app_store: Option<AppStoreListing>,
+    pub play: Option<PlayListing>,
+}
+
+/// An app's license in the App Store.
+#[derive(Clone, Debug)]
+pub struct AppStoreListing {
+    /// The non-consumable product.
+    pub product_id: String,
+    pub config: AppStoreConfig,
+}
+
+/// An app's license in Google Play.
+#[derive(Clone, Debug)]
+pub struct PlayListing {
+    /// The one-time product.
+    pub product_id: String,
+    pub config: PlayConfig,
+}
+
 fn var(name: &str) -> Option<String> {
     std::env::var(name)
         .ok()
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
+}
+
+/// An app's id as its variables begin: `my-app` is `MY_APP`.
+fn prefix(id: &str) -> String {
+    id.to_ascii_uppercase().replace('-', "_")
+}
+
+/// Every one of `names`, or `None` when an app sets none of its `own` (the
+/// first of them). Names what is missing when it sets only some.
+fn all_or_none<const N: usize>(
+    var: &impl Fn(&str) -> Option<String>,
+    names: [String; N],
+    own: usize,
+    missing: &mut Vec<String>,
+) -> Option<[String; N]> {
+    let values = names.each_ref().map(|name| var(name));
+    if values[..own].iter().all(Option::is_none) {
+        return None;
+    }
+    let absent = names
+        .iter()
+        .zip(&values)
+        .filter(|(_, value)| value.is_none());
+    missing.extend(absent.map(|(name, _)| name.clone()));
+    // A PEM key fits on one line of a settings file with `\n` in it.
+    Some(values.map(|value| value.unwrap_or_default().replace("\\n", "\n")))
 }
 
 fn required(name: &str, missing: &mut Vec<String>) -> String {
@@ -118,7 +191,7 @@ impl Config {
                     "app id {id:?} must be lower-case letters, digits and -"
                 ));
             }
-            let prefix = id.to_ascii_uppercase().replace('-', "_");
+            let prefix = prefix(id);
             let machine_limit = match var(&format!("{prefix}_MACHINE_LIMIT")) {
                 Some(limit) => limit
                     .parse()
@@ -151,20 +224,143 @@ impl Config {
     }
 }
 
+impl Config {
+    /// The app stores each app is sold in, by app id, from the environment.
+    /// An app with no store settings is not in it.
+    pub fn stores_from_env(&self) -> Result<BTreeMap<String, AppStores>, String> {
+        self.stores(var)
+    }
+
+    fn stores(
+        &self,
+        var: impl Fn(&str) -> Option<String>,
+    ) -> Result<BTreeMap<String, AppStores>, String> {
+        let mut missing = Vec::new();
+        let mut stores = BTreeMap::new();
+        for app in &self.apps {
+            let prefix = prefix(&app.id);
+            let apple_id = format!("{prefix}_APP_STORE_APP_APPLE_ID");
+            let app_apple_id = var(&apple_id)
+                .map(|id| {
+                    id.parse()
+                        .map_err(|_| format!("{apple_id} must be a number"))
+                })
+                .transpose()?;
+            let app_store = all_or_none(
+                &var,
+                [
+                    format!("{prefix}_APP_STORE_PRODUCT_ID"),
+                    format!("{prefix}_APP_STORE_BUNDLE_ID"),
+                    "APP_STORE_ISSUER_ID".into(),
+                    "APP_STORE_KEY_ID".into(),
+                    "APP_STORE_PRIVATE_KEY".into(),
+                ],
+                2,
+                &mut missing,
+            )
+            .map(
+                |[product_id, bundle_id, issuer_id, key_id, private_key_pem]| AppStoreListing {
+                    product_id,
+                    config: AppStoreConfig {
+                        issuer_id,
+                        key_id,
+                        private_key_pem,
+                        bundle_id,
+                        app_apple_id,
+                    },
+                },
+            );
+            if app_store.is_none() && app_apple_id.is_some() {
+                missing.push(format!("{prefix}_APP_STORE_PRODUCT_ID"));
+                missing.push(format!("{prefix}_APP_STORE_BUNDLE_ID"));
+            }
+            let play = all_or_none(
+                &var,
+                [
+                    format!("{prefix}_GOOGLE_PLAY_PRODUCT_ID"),
+                    format!("{prefix}_GOOGLE_PLAY_PACKAGE_NAME"),
+                    format!("{prefix}_GOOGLE_PLAY_NOTIFICATION_SECRET"),
+                    "GOOGLE_PLAY_SERVICE_ACCOUNT_EMAIL".into(),
+                    "GOOGLE_PLAY_PRIVATE_KEY".into(),
+                ],
+                3,
+                &mut missing,
+            )
+            .map(
+                |[
+                    product_id,
+                    package_name,
+                    secret,
+                    service_account_email,
+                    private_key_pem,
+                ]| {
+                    PlayListing {
+                        product_id,
+                        config: PlayConfig {
+                            service_account_email,
+                            private_key_pem,
+                            package_name,
+                            notification_secret: Some(secret),
+                        },
+                    }
+                },
+            );
+            if app_store.is_some() || play.is_some() {
+                stores.insert(app.id.clone(), AppStores { app_store, play });
+            }
+        }
+        if !missing.is_empty() {
+            missing.sort();
+            missing.dedup();
+            return Err(format!("not set: {}", missing.join(", ")));
+        }
+        let listings = || stores.values();
+        if listings()
+            .filter_map(|app| app.app_store.as_ref())
+            .any(|listing| !listing.config.has_usable_key())
+        {
+            return Err("APP_STORE_PRIVATE_KEY is not a P-256 private key in PEM form".into());
+        }
+        if listings()
+            .filter_map(|app| app.play.as_ref())
+            .any(|listing| !listing.config.has_usable_key())
+        {
+            return Err("GOOGLE_PLAY_PRIVATE_KEY is not an RSA private key in PEM form".into());
+        }
+        Ok(stores)
+    }
+}
+
 impl Server {
-    /// Builds every app's service over `db`.
+    /// Builds every app's service over `db`, for apps sold through Stripe only.
     pub fn new(
         config: &Config,
+        db: surrealdb::Surreal<surrealdb::engine::any::Any>,
+    ) -> Result<Self, String> {
+        Self::with_stores(config, &BTreeMap::new(), db)
+    }
+
+    /// Builds every app's service over `db`, with the app stores each is sold
+    /// in ([`Config::stores_from_env`]).
+    pub fn with_stores(
+        config: &Config,
+        stores: &BTreeMap<String, AppStores>,
         db: surrealdb::Surreal<surrealdb::engine::any::Any>,
     ) -> Result<Self, String> {
         let mut apps = BTreeMap::new();
         let mut clients = BTreeMap::new();
         for app in &config.apps {
-            let catalog = Catalog::new(vec![
-                CatalogProduct::new(app.product.as_str(), PurchaseKind::OneTime)
-                    .stripe_price(app.stripe_price.as_str()),
-            ])
-            .map_err(|error| format!("{}: {error:?}", app.id))?;
+            let AppStores { app_store, play } = stores.get(&app.id).cloned().unwrap_or_default();
+            let mut product = CatalogProduct::new(app.product.as_str(), PurchaseKind::OneTime)
+                .stripe_price(app.stripe_price.as_str());
+            if let Some(listing) = &app_store {
+                product = product.app_store_id(listing.product_id.as_str());
+            }
+            if let Some(listing) = &play {
+                product = product.play_id(listing.product_id.as_str());
+            }
+            let catalog =
+                Catalog::new(vec![product]).map_err(|error| format!("{}: {error:?}", app.id))?;
             let stripe = StripeClient::new(StripeConfig {
                 secret_key: config.stripe_secret.clone(),
                 webhook_secret: app.webhook_secret.clone(),
@@ -172,6 +368,13 @@ impl Server {
             });
             clients.insert(app.id.clone(), stripe.clone());
             let store = SurrealStore::new(db.clone(), app.id.as_str());
+            let mut service = PaymentsService::new(catalog, store.clone()).with_stripe(stripe);
+            if let Some(listing) = app_store {
+                service = service.with_app_store(AppStoreClient::new(listing.config));
+            }
+            if let Some(listing) = play {
+                service = service.with_play(PlayClient::new(listing.config));
+            }
             apps.insert(
                 app.id.clone(),
                 LicenseApp {
@@ -181,7 +384,7 @@ impl Server {
                     machine_limit: app.machine_limit,
                     signer: LicenseSigner::from_seed(&app.signing_key)
                         .map_err(|error| format!("{}: {error}", app.id))?,
-                    service: PaymentsService::new(catalog, store.clone()).with_stripe(stripe),
+                    service,
                     activations: store,
                 },
             );
@@ -206,6 +409,14 @@ impl Server {
             .route("/apps/{app}/thanks", get(thanks))
             .route("/apps/{app}/cancelled", get(cancelled))
             .route("/api/v1/apps/{app}/stripe_webhooks", post(webhook))
+            .route(
+                "/api/v1/apps/{app}/app_store_notifications",
+                post(app_store_notification),
+            )
+            .route(
+                "/api/v1/apps/{app}/play_notifications",
+                post(play_notification),
+            )
             .with_state(state)
             .nest("/api/v1", licenses)
     }
@@ -383,6 +594,78 @@ async fn webhook(
     }
 }
 
+/// The answer to a store's notification, logged like Stripe's.
+fn notified(
+    app: &App,
+    store: &'static str,
+    result: Result<WebhookOutcome, WebhookFailure>,
+) -> StatusCode {
+    match result {
+        Ok(outcome) => {
+            tracing::info!(app = %app.id, store, ?outcome, "store_notification");
+            StatusCode::OK
+        }
+        Err(WebhookFailure::Rejected) => StatusCode::BAD_REQUEST,
+        Err(WebhookFailure::Retry(error)) => {
+            tracing::error!(app = %app.id, store, %error, "store_notification_failed");
+            StatusCode::INTERNAL_SERVER_ERROR
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AppStoreNotification {
+    signed_payload: String,
+}
+
+/// An App Store Server Notification V2: a refund, or a refund taken back.
+async fn app_store_notification(
+    State(server): Shared,
+    Path(app_id): Path<String>,
+    body: Bytes,
+) -> StatusCode {
+    let Some(app) = sold_in(&server, &app_id, |product| product.app_store_id.is_some()) else {
+        return StatusCode::NOT_FOUND;
+    };
+    let Ok(notification) = serde_json::from_slice::<AppStoreNotification>(&body) else {
+        return StatusCode::BAD_REQUEST;
+    };
+    let payload = &notification.signed_payload;
+    let result = app.service.handle_app_store_notification(payload).await;
+    notified(app, "app_store", result)
+}
+
+/// A Google Play real-time developer notification: a voided purchase.
+async fn play_notification(
+    State(server): Shared,
+    Path(app_id): Path<String>,
+    RawQuery(query): RawQuery,
+    body: Bytes,
+) -> StatusCode {
+    let Some(app) = sold_in(&server, &app_id, |product| product.play_id.is_some()) else {
+        return StatusCode::NOT_FOUND;
+    };
+    let secret = play::secret_of(query.as_deref().unwrap_or_default());
+    let result = app.service.handle_play_notification(&secret, &body).await;
+    notified(app, "play_store", result)
+}
+
+/// The app, if this server sells it in the store `listed` asks about.
+fn sold_in<'a>(
+    server: &'a Server,
+    app_id: &str,
+    listed: impl Fn(&CatalogProduct) -> bool,
+) -> Option<&'a App> {
+    let app = server.apps.get(app_id)?;
+    app.service
+        .catalog()
+        .products()
+        .iter()
+        .any(listed)
+        .then_some(app)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -394,14 +677,14 @@ mod tests {
     use crate::{
         entitlements::{EntitlementStatus, Provider},
         license::file::LicenseClaims,
-        server::store::{PurchaseRecord, Store},
+        server::{
+            play::testing::{Google, push},
+            store::{PurchaseRecord, Store},
+        },
     };
 
-    async fn server() -> (Router, Arc<BTreeMap<String, App>>) {
-        let db = surrealdb::engine::any::connect("mem://").await.unwrap();
-        db.use_ns("test").use_db("test").await.unwrap();
-        SurrealStore::apply_schema(&db).await.unwrap();
-        let config = Config {
+    fn config() -> Config {
+        Config {
             public_url: "https://pay.example.com".into(),
             port: 0,
             stripe_secret: "sk_test_x".into(),
@@ -414,8 +697,14 @@ mod tests {
                 signing_key: base64::engine::general_purpose::STANDARD.encode([5u8; 32]),
                 machine_limit: 2,
             }],
-        };
-        let server = Server::new(&config, db).unwrap();
+        }
+    }
+
+    async fn server() -> (Router, Arc<BTreeMap<String, App>>) {
+        let db = surrealdb::engine::any::connect("mem://").await.unwrap();
+        db.use_ns("test").use_db("test").await.unwrap();
+        SurrealStore::apply_schema(&db).await.unwrap();
+        let server = Server::new(&config(), db).unwrap();
         let apps = server.apps.clone();
         (server.router(), apps)
     }
@@ -522,5 +811,248 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    /// Settings like the README's, for stores of an app `tally`.
+    fn store_settings() -> BTreeMap<String, String> {
+        use crate::server::jwt::testing::{EC_KEY_PEM, RSA_KEY_PEM};
+
+        [
+            ("APP_STORE_ISSUER_ID", "issuer"),
+            ("APP_STORE_KEY_ID", "key"),
+            ("APP_STORE_PRIVATE_KEY", &EC_KEY_PEM.replace('\n', "\\n")),
+            ("GOOGLE_PLAY_SERVICE_ACCOUNT_EMAIL", "verifier@example.com"),
+            ("GOOGLE_PLAY_PRIVATE_KEY", RSA_KEY_PEM),
+            ("TALLY_APP_STORE_PRODUCT_ID", STORE_PRODUCT),
+            ("TALLY_APP_STORE_BUNDLE_ID", BUNDLE),
+            ("TALLY_GOOGLE_PLAY_PRODUCT_ID", STORE_PRODUCT),
+            ("TALLY_GOOGLE_PLAY_PACKAGE_NAME", "com.example.game"),
+            ("TALLY_GOOGLE_PLAY_NOTIFICATION_SECRET", "our-secret"),
+        ]
+        .map(|(name, value)| (name.to_string(), value.to_string()))
+        .into()
+    }
+
+    const STORE_PRODUCT: &str = "com.example.tally.full";
+    const BUNDLE: &str = "com.example.tally";
+
+    fn stores(settings: &BTreeMap<String, String>) -> Result<BTreeMap<String, AppStores>, String> {
+        config().stores(|name| settings.get(name).cloned())
+    }
+
+    #[test]
+    fn store_settings_are_all_there_or_all_absent() {
+        let full = store_settings();
+        let found = stores(&full).unwrap();
+        let tally = &found["tally"];
+        let app_store = tally.app_store.as_ref().unwrap();
+        assert_eq!(app_store.config.bundle_id, BUNDLE);
+        assert_eq!(app_store.config.app_apple_id, None);
+        let play = tally.play.as_ref().unwrap();
+        assert_eq!(play.product_id, STORE_PRODUCT);
+
+        // None at all, or the account's own without an app that uses them.
+        assert!(stores(&BTreeMap::new()).unwrap().is_empty());
+        let mut unused = full.clone();
+        unused.retain(|name, _| !name.starts_with("TALLY_"));
+        assert!(stores(&unused).unwrap().is_empty());
+        // One store without the other.
+        let mut google_only = full.clone();
+        google_only.retain(|name, _| !name.contains("APP_STORE"));
+        assert!(stores(&google_only).unwrap()["tally"].app_store.is_none());
+
+        // Any one that is missing is named.
+        for name in full.keys() {
+            let mut partial = full.clone();
+            partial.remove(name);
+            assert_eq!(stores(&partial).unwrap_err(), format!("not set: {name}"));
+        }
+        let mut lone = full.clone();
+        lone.retain(|name, _| !name.starts_with("TALLY_APP_STORE"));
+        lone.insert("TALLY_APP_STORE_APP_APPLE_ID".into(), "123".into());
+        assert_eq!(
+            stores(&lone).unwrap_err(),
+            "not set: TALLY_APP_STORE_BUNDLE_ID, TALLY_APP_STORE_PRODUCT_ID"
+        );
+
+        for (name, value, error) in [
+            ("TALLY_APP_STORE_APP_APPLE_ID", "id123", "must be a number"),
+            ("APP_STORE_PRIVATE_KEY", "nonsense", "not a P-256"),
+            ("GOOGLE_PLAY_PRIVATE_KEY", "nonsense", "not an RSA"),
+        ] {
+            let mut wrong = full.clone();
+            wrong.insert(name.into(), value.into());
+            let said = stores(&wrong).unwrap_err();
+            assert!(said.starts_with(name) && said.contains(error), "{said}");
+            assert!(!said.contains("nonsense"));
+        }
+    }
+
+    /// Plays Apple's transaction lookup: answers about any transaction with
+    /// what it is told to, signed by the test chain.
+    async fn apple(says: Arc<std::sync::Mutex<serde_json::Value>>) -> String {
+        let answer = move || {
+            let signed = crate::apple_jws::testing::sign(&*says.lock().unwrap());
+            async move { axum::Json(serde_json::json!({ "signedTransactionInfo": signed })) }
+        };
+        let router = Router::new().route("/inApps/v1/transactions/{id}", get(answer));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        origin
+    }
+
+    /// The server on a real (in-memory) database, selling Tally in both
+    /// stores, against a pretend Apple and Google.
+    async fn in_both_stores(apple: &str, google: &Google) -> Router {
+        let db = surrealdb::engine::any::connect("mem://").await.unwrap();
+        db.use_ns("test").use_db("test").await.unwrap();
+        SurrealStore::apply_schema(&db).await.unwrap();
+        let listings = stores(&store_settings()).unwrap();
+        let mut server = Server::with_stores(&config(), &listings, db).unwrap();
+        let mut app = Arc::into_inner(server.apps)
+            .unwrap()
+            .remove("tally")
+            .unwrap();
+        let listing = listings["tally"].app_store.clone().unwrap();
+        app.service = app
+            .service
+            .with_app_store(AppStoreClient::against(listing.config, apple))
+            .with_play(google.client());
+        server.apps = Arc::new([("tally".to_string(), app)].into());
+        server.router()
+    }
+
+    fn transaction() -> serde_json::Value {
+        serde_json::json!({
+            "transactionId": "2000000000001", "originalTransactionId": "2000000000001",
+            "bundleId": BUNDLE, "productId": STORE_PRODUCT, "environment": "Production",
+        })
+    }
+
+    fn claimed(token: &str) -> serde_json::Value {
+        serde_json::json!({
+            "store": "app_store", "product_id": STORE_PRODUCT,
+            "token": token, "transaction_id": "2000000000001",
+        })
+    }
+
+    const CLAIM: &str = "/api/v1/apps/tally/licenses/claim";
+    const ACTIVATE: &str = "/api/v1/apps/tally/licenses/activate";
+
+    #[tokio::test]
+    async fn an_app_store_purchase_gets_its_key_over_http_until_it_is_refunded() {
+        use crate::apple_jws::testing::sign;
+
+        let says = Arc::new(std::sync::Mutex::new(transaction()));
+        let google = Google::start().await;
+        let router = in_both_stores(&apple(says.clone()).await, &google).await;
+        let request = claimed(&sign(&transaction()));
+
+        // Two at once, on the real store.
+        let (first, second) = tokio::join!(
+            post(&router, CLAIM, request.clone()),
+            post(&router, CLAIM, request.clone())
+        );
+        assert_eq!((first.0, second.0), (StatusCode::OK, StatusCode::OK));
+        assert_eq!(first.1, second.1);
+        let key = first.1["key"].as_str().unwrap().to_string();
+        assert!(key.starts_with("TALLY-"));
+        let laptop = serde_json::json!({ "key": key, "machine": "laptop" });
+        let (status, _) = post(&router, ACTIVATE, laptop.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+
+        // Another app's purchase, another product, and a forgery.
+        let mut foreign = transaction();
+        foreign["bundleId"] = "com.example.other".into();
+        for token in [sign(&foreign), "e30.e30.e30".into()] {
+            let (status, body) = post(&router, CLAIM, claimed(&token)).await;
+            assert_eq!(
+                (status, body["error"].as_str()),
+                (StatusCode::BAD_REQUEST, Some("invalid_purchase"))
+            );
+        }
+        let mut other = request.clone();
+        other["product_id"] = "com.example.tally.tip".into();
+        let (status, body) = post(&router, CLAIM, other).await;
+        assert_eq!(
+            (status, body["error"].as_str()),
+            (StatusCode::BAD_REQUEST, Some("wrong_product"))
+        );
+
+        // Refunded: Apple says so, and the notification revokes the key.
+        says.lock().unwrap()["revocationDate"] = 1_800_000_000_000_i64.into();
+        let notification = serde_json::json!({ "signedPayload": sign(&serde_json::json!({
+            "notificationType": "REFUND",
+            "data": {
+                "bundleId": BUNDLE, "environment": "Production",
+                "signedTransactionInfo": sign(&transaction()),
+            },
+        })) });
+        let address = "/api/v1/apps/tally/app_store_notifications";
+        let (status, _) = post(&router, address, notification).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, body) = post(&router, ACTIVATE, laptop).await;
+        assert_eq!(
+            (status, body["error"].as_str()),
+            (StatusCode::FORBIDDEN, Some("revoked"))
+        );
+        let (status, body) = post(&router, CLAIM, request).await;
+        assert_eq!(
+            (status, body["error"].as_str()),
+            (StatusCode::FORBIDDEN, Some("revoked"))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_google_play_refund_revokes_the_key_over_http() {
+        let google = Google::start().await;
+        let router = in_both_stores("http://127.0.0.1:9", &google).await;
+        let says = |state: i32| {
+            *google.says.lock().unwrap() = (
+                200,
+                serde_json::json!({ "purchaseState": state, "orderId": "GPA.1" }),
+            );
+        };
+        says(0);
+        let request = serde_json::json!({
+            "store": "play_store", "product_id": STORE_PRODUCT,
+            "token": "one", "transaction_id": "one",
+        });
+        let (status, body) = post(&router, CLAIM, request).await;
+        assert_eq!(status, StatusCode::OK);
+        let laptop = serde_json::json!({ "key": body["key"], "machine": "laptop" });
+        let (status, _) = post(&router, ACTIVATE, laptop.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+
+        says(1);
+        let voided = push(serde_json::json!({
+            "packageName": "com.example.game",
+            "voidedPurchaseNotification": { "purchaseToken": "one", "productType": 2, "refundType": 1 }
+        }));
+        let voided: serde_json::Value = serde_json::from_slice(&voided).unwrap();
+        let address =
+            |secret: &str| format!("/api/v1/apps/tally/play_notifications?token={secret}");
+        let (status, _) = post(&router, &address("a-guess"), voided.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _) = post(&router, &address("our-secret"), voided).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = post(&router, ACTIVATE, laptop).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn an_app_without_store_settings_says_it_is_not_sold_there() {
+        let (router, _) = server().await;
+        let (status, body) = post(&router, CLAIM, claimed("x")).await;
+        assert_eq!(
+            (status, body["error"].as_str()),
+            (StatusCode::NOT_FOUND, Some("not_sold_here"))
+        );
+        for address in ["app_store_notifications", "play_notifications?token=x"] {
+            let address = format!("/api/v1/apps/tally/{address}");
+            let (status, _) = post(&router, &address, serde_json::json!({})).await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+        }
     }
 }
