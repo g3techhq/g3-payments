@@ -6,6 +6,33 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-31
+
+**Breaking** only for code that writes a `CatalogProduct` out field by field:
+it has a new one. `CatalogProduct::new` is as before.
+
+### Added
+
+- `CatalogProduct::former_stripe_price`: a price the product was sold at before.
+  Its subscriptions go on being renewed and ended by webhooks, where a changed
+  price made them `other_product`. Checkout only sells at `stripe_price`.
+- `g3-payments-server`: the license key is on Stripe's receipt (turn on Stripe's
+  email about successful payments), and the thanks page says where to write. A
+  buyer who closed that page before copying the key had no other way to it.
+
+### Security
+
+- `g3-payments-server` limits how often one address, one network, and everybody
+  together may open `/apps/<app>/buy` and `/thanks` and call `licenses/claim`.
+  Each of those asks Stripe, Apple or Google, whose quota all apps share, so a
+  loop could stop every app from selling. Set `CLIENT_IP_HEADER` to your proxy's
+  header.
+
+### Fixed
+
+- `ActivateError` and the server's thanks page count devices, not computers, and
+  get one right: a phone's owner read "already in use on 1 computers".
+
 ## [0.3.1] - 2026-12-27
 
 ### Added

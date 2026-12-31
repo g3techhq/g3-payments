@@ -109,7 +109,7 @@ pub enum ActivateError {
     NotPaid,
     /// The purchase was refunded.
     Revoked,
-    /// The key is active on as many machines as it allows.
+    /// The key is active on as many devices as it allows.
     MachineLimit(u32),
     /// The server answered with a license this app cannot read.
     BadLicense,
@@ -123,9 +123,12 @@ impl std::fmt::Display for ActivateError {
             Self::UnknownKey => f.write_str("That license key isn't one we know. Check it and try again."),
             Self::NotPaid => f.write_str("That purchase hasn't gone through yet. Try again in a minute."),
             Self::Revoked => f.write_str("That license was refunded and no longer works."),
+            Self::MachineLimit(1) => f.write_str(
+                "That key is already in use on another device. Deactivate it there first.",
+            ),
             Self::MachineLimit(limit) => write!(
                 f,
-                "That key is already in use on {limit} computers. Deactivate one of them first."
+                "That key is already in use on {limit} devices. Deactivate one of them first."
             ),
             Self::BadLicense => f.write_str("The license server sent something this version can't read. Update the app and try again."),
             Self::Unavailable(_) => f.write_str("Couldn't reach the license server. Check your connection and try again."),
@@ -375,6 +378,18 @@ fn http() -> Result<reqwest::Client, ActivateError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_full_key_says_so_for_one_device_and_for_several() {
+        assert_eq!(
+            ActivateError::MachineLimit(1).to_string(),
+            "That key is already in use on another device. Deactivate it there first."
+        );
+        assert_eq!(
+            ActivateError::MachineLimit(3).to_string(),
+            "That key is already in use on 3 devices. Deactivate one of them first."
+        );
+    }
 
     #[test]
     fn routes_and_the_buy_page_sit_under_the_app() {

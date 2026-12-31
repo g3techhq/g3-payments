@@ -33,6 +33,11 @@ pub struct CatalogProduct {
     pub kind: PurchaseKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stripe_price: Option<String>,
+    /// Prices this product was sold at before. Nobody can buy at one any
+    /// more, but a subscription keeps the price it started with, so its
+    /// renewals and its end still name it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub former_stripe_prices: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app_store_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -45,6 +50,7 @@ impl CatalogProduct {
             key: key.into(),
             kind,
             stripe_price: None,
+            former_stripe_prices: Vec::new(),
             app_store_id: None,
             play_id: None,
         }
@@ -52,6 +58,12 @@ impl CatalogProduct {
 
     pub fn stripe_price(mut self, price: impl Into<String>) -> Self {
         self.stripe_price = Some(price.into());
+        self
+    }
+
+    /// Adds a price the product is no longer sold at.
+    pub fn former_stripe_price(mut self, price: impl Into<String>) -> Self {
+        self.former_stripe_prices.push(price.into());
         self
     }
 
@@ -118,14 +130,20 @@ impl Catalog {
         }
         // Each provider's ids are checked on their own: the App Store and
         // Play usually share an id for the same product, which is fine.
-        let providers: [fn(&CatalogProduct) -> Option<&String>; 3] = [
-            |product| product.stripe_price.as_ref(),
-            |product| product.app_store_id.as_ref(),
-            |product| product.play_id.as_ref(),
+        let providers: [fn(&CatalogProduct) -> Vec<&String>; 3] = [
+            |product| {
+                product
+                    .stripe_price
+                    .iter()
+                    .chain(&product.former_stripe_prices)
+                    .collect()
+            },
+            |product| product.app_store_id.iter().collect(),
+            |product| product.play_id.iter().collect(),
         ];
-        for id_of in providers {
+        for ids_of in providers {
             let mut seen = std::collections::BTreeSet::new();
-            for id in products.iter().filter_map(id_of) {
+            for id in products.iter().flat_map(ids_of) {
                 if id.is_empty() {
                     return Err(CatalogError::Empty);
                 }
@@ -145,8 +163,15 @@ impl Catalog {
         self.products.iter().find(|product| &product.key == key)
     }
 
+    /// The product sold at this price, now or before.
     pub fn by_stripe_price(&self, price: &str) -> Option<&CatalogProduct> {
-        self.find(|product| product.stripe_price.as_deref() == Some(price))
+        self.find(|product| {
+            product.stripe_price.as_deref() == Some(price)
+                || product
+                    .former_stripe_prices
+                    .iter()
+                    .any(|former| former == price)
+        })
     }
 
     pub fn by_app_store_id(&self, id: &str) -> Option<&CatalogProduct> {
@@ -255,6 +280,40 @@ mod tests {
             CatalogProduct::new("a", PurchaseKind::OneTime).play_id(""),
         ]);
         assert_eq!(empty.unwrap_err(), CatalogError::Empty);
+    }
+
+    #[test]
+    fn a_former_price_still_names_its_product() {
+        let annual = || {
+            CatalogProduct::new("membership", PurchaseKind::Subscription)
+                .stripe_price("price_2027")
+                .former_stripe_price("price_2026")
+        };
+        let catalog = Catalog::new(vec![annual()]).unwrap();
+        for price in ["price_2026", "price_2027"] {
+            assert_eq!(
+                catalog.by_stripe_price(price).unwrap().key,
+                ProductKey::from("membership")
+            );
+        }
+        // What a new buyer pays.
+        let product = catalog.get(&ProductKey::from("membership")).unwrap();
+        assert_eq!(product.stripe_price.as_deref(), Some("price_2027"));
+        for former in ["price_2026", "price_2027"] {
+            let other = CatalogProduct::new("other", PurchaseKind::Subscription);
+            assert_eq!(
+                Catalog::new(vec![annual(), other.former_stripe_price(former)]).unwrap_err(),
+                CatalogError::DuplicateProviderId(former.into())
+            );
+        }
+        let empty = CatalogProduct::new("other", PurchaseKind::Subscription);
+        assert_eq!(
+            Catalog::new(vec![empty.former_stripe_price("")]).unwrap_err(),
+            CatalogError::Empty
+        );
+        let round_trip: Catalog =
+            serde_json::from_str(&serde_json::to_string(&catalog).unwrap()).unwrap();
+        assert_eq!(round_trip, catalog);
     }
 
     #[test]

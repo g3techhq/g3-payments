@@ -9,6 +9,7 @@
 //! | --- | --- |
 //! | `PUBLIC_URL` | the server's origin, such as `https://pay.g3tech.net` |
 //! | `PORT` | default `8080` |
+//! | `CLIENT_IP_HEADER` | the header your proxy writes the visitor's address in, such as `CF-Connecting-IP`; without it, only the limits for everybody together hold |
 //! | `SURREALDB_HOST`, `SURREALDB_USER`, `SURREALDB_PASSWORD`, `SURREALDB_NAMESPACE`, `SURREALDB_NAME` | the database |
 //! | `STRIPE_SECRET_KEY` | one Stripe account for every app |
 //! | `G3_PAYMENTS_APPS` | the app ids, comma separated: `skicut,tally` |
@@ -57,9 +58,12 @@ use axum::{
     body::Bytes,
     extract::{Path, Query, RawQuery, State},
     http::{HeaderMap, StatusCode, header},
+    middleware::from_fn_with_state,
     response::{Html, IntoResponse, Redirect, Response},
     routing::{get, post},
 };
+
+use g3_auth::rate_limit::{self, KeyBy, Limit, RateLimits};
 
 use super::{
     app_store::{AppStoreClient, AppStoreConfig},
@@ -77,12 +81,16 @@ use crate::{
 /// One app on the server, with its store.
 pub type App = LicenseApp<SurrealStore, SurrealStore>;
 
+/// Who answers a buyer something went wrong for.
+const SUPPORT: &str = "support@g3tech.net";
+
 /// Everything the routes need.
 pub struct Server {
     pub public_url: String,
     pub apps: Arc<BTreeMap<String, App>>,
     /// Each app's Stripe client, for the thanks page's lookup.
     pub stripe: BTreeMap<String, StripeClient>,
+    limits: Arc<RateLimits>,
     /// For the readiness check.
     pub db: surrealdb::Surreal<surrealdb::engine::any::Any>,
 }
@@ -104,6 +112,8 @@ pub struct AppConfig {
 pub struct Config {
     pub public_url: String,
     pub port: u16,
+    /// Where the proxy writes the visitor's address.
+    pub client_ip_header: Option<String>,
     pub stripe_secret: String,
     pub apps: Vec<AppConfig>,
 }
@@ -218,6 +228,7 @@ impl Config {
         Ok(Self {
             public_url,
             port,
+            client_ip_header: var("CLIENT_IP_HEADER"),
             stripe_secret,
             apps,
         })
@@ -391,6 +402,7 @@ impl Server {
         }
         Ok(Self {
             public_url: config.public_url.clone(),
+            limits: limits(config.client_ip_header.as_deref()),
             apps: Arc::new(apps),
             stripe: clients,
             db,
@@ -400,6 +412,7 @@ impl Server {
     /// Every route.
     pub fn router(self) -> Router {
         let licenses = license_keys::routes(self.apps.clone());
+        let limits = Arc::clone(&self.limits);
         let state = Arc::new(self);
         Router::new()
             .route("/healthz", get(|| async { "ok" }))
@@ -419,7 +432,32 @@ impl Server {
             )
             .with_state(state)
             .nest("/api/v1", licenses)
+            .layer(from_fn_with_state(limits, rate_limit::enforce))
     }
+}
+
+/// How often visitors may ask for what costs a call to Stripe, Apple or Google.
+/// Each account there has one quota for every app, so a loop over one page could
+/// stop all of them. What everybody together may do stays below those quotas, and
+/// what one address or network may do far below that, so nobody uses it up alone.
+fn limits(client_ip_header: Option<&str>) -> Arc<RateLimits> {
+    const BUY: &[&str] = &["/apps/{app}/buy", "/apps/{app}/thanks"];
+    const CLAIM: &[&str] = &["/api/v1/apps/{app}/licenses/claim"];
+    let limits = RateLimits::new()
+        // Stripe takes 100 calls a second.
+        .limit(Limit::per_minute(BUY, KeyBy::Global, 3_000))
+        // Google Play takes 200,000 a day, and a claim is two.
+        .limit(Limit::per_hour(CLAIM, KeyBy::Global, 4_000));
+    let Some(header) = client_ip_header else {
+        // All visitors would share what one may do.
+        tracing::warn!("client_ip_header_not_set");
+        return limits.shared();
+    };
+    limits
+        .client_ip_header(header)
+        .limit(Limit::per_hour(BUY, KeyBy::ClientIp, 60))
+        .limit(Limit::per_hour(CLAIM, KeyBy::ClientIp, 30))
+        .shared()
 }
 
 type Shared = State<Arc<Server>>;
@@ -467,13 +505,10 @@ async fn home(State(server): Shared) -> Html<String> {
     )
 }
 
-async fn buy(State(server): Shared, Path(app_id): Path<String>) -> Response {
-    let Some(app) = server.apps.get(&app_id) else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    let key = generate_key(&app.id);
-    let base = format!("{}/apps/{}", server.public_url, app.id);
-    let request = CheckoutRequest {
+/// The purchase of `key`.
+fn checkout_for(key: String, app: &App, public_url: &str) -> CheckoutRequest {
+    let base = format!("{public_url}/apps/{}", app.id);
+    CheckoutRequest {
         product: app.product.clone(),
         user: key.clone(),
         customer: None,
@@ -481,9 +516,20 @@ async fn buy(State(server): Shared, Path(app_id): Path<String>) -> Response {
         cancel_url: format!("{base}/cancelled"),
         automatic_tax: false,
         metadata: BTreeMap::new(),
-        params: BTreeMap::new(),
+        // On Stripe's receipt, so a buyer who closes the page still has it.
+        params: BTreeMap::from([(
+            "payment_intent_data[description]".into(),
+            format!("{} license key: {key}. Questions: {SUPPORT}", app.name),
+        )]),
         idempotency_key: format!("license-{key}"),
+    }
+}
+
+async fn buy(State(server): Shared, Path(app_id): Path<String>) -> Response {
+    let Some(app) = server.apps.get(&app_id) else {
+        return StatusCode::NOT_FOUND.into_response();
     };
+    let request = checkout_for(generate_key(&app.id), app, &server.public_url);
     match app.service.checkout(request).await {
         Ok(session) => Redirect::to(&session.url).into_response(),
         Err(error) => {
@@ -532,7 +578,8 @@ async fn thanks(
     let (Some(key), true) = (status.user, status.paid) else {
         return page(
             "Payment processing",
-            &format!("<h1>Thanks!</h1><p>Your payment for {name} is still processing. Reload this page in a few minutes to get your license key.</p>"),
+            &format!("<h1>Thanks!</h1><p>Your payment for {name} is still processing. Reload this page in a few minutes to get your license key. \
+             If it doesn't come, write to {SUPPORT}.</p>"),
         )
         .into_response();
     };
@@ -543,13 +590,22 @@ async fn thanks(
             &format!(
                 "<h1>Thanks for buying {name}!</h1><p>Your license key:</p><code>{}</code>\
                  <p>In {name}, open <b>About</b>, choose <b>Enter license key</b>, and paste it. \
-                 It works on up to {} computers. Keep this key: bookmark this page or save the key somewhere safe.</p>",
+                 It works on {}. Keep this key somewhere safe. If you lose it, or something goes wrong, write to \
+                 <a href=\"mailto:{SUPPORT}\">{SUPPORT}</a>.</p>",
                 escape(&key),
-                app.machine_limit,
+                devices(app.machine_limit),
             ),
         ),
     )
         .into_response()
+}
+
+/// How many devices one key is for.
+fn devices(limit: u32) -> String {
+    match limit {
+        1 => "one device".into(),
+        _ => format!("up to {limit} devices"),
+    }
 }
 
 async fn cancelled(State(server): Shared, Path(app_id): Path<String>) -> Response {
@@ -687,6 +743,7 @@ mod tests {
         Config {
             public_url: "https://pay.example.com".into(),
             port: 0,
+            client_ip_header: Some("cf-connecting-ip".into()),
             stripe_secret: "sk_test_x".into(),
             apps: vec![AppConfig {
                 id: "tally".into(),
@@ -730,6 +787,86 @@ mod tests {
             status,
             serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
         )
+    }
+
+    #[tokio::test]
+    async fn the_receipt_carries_the_key() {
+        let (_, apps) = server().await;
+        let request = checkout_for("TALLY-1".into(), &apps["tally"], "https://pay.test");
+        assert_eq!(
+            request.params["payment_intent_data[description]"],
+            "Tally license key: TALLY-1. Questions: support@g3tech.net"
+        );
+    }
+
+    /// Asks from `address` until refused, `most` times at the most, and says how
+    /// often it was let through. For an app that isn't sold, so nothing calls
+    /// Stripe or a store.
+    async fn let_through(router: &Router, path: &str, address: &str, most: u32) -> u32 {
+        for done in 0..most {
+            let request = axum::http::Request::builder()
+                .method(if path.ends_with("claim") {
+                    "POST"
+                } else {
+                    "GET"
+                })
+                .uri(path)
+                .header("cf-connecting-ip", address)
+                .body(Body::empty())
+                .unwrap();
+            let answer = router.clone().oneshot(request).await.unwrap();
+            if answer.status() == StatusCode::TOO_MANY_REQUESTS {
+                return done;
+            }
+        }
+        most
+    }
+
+    #[test]
+    fn the_thanks_page_counts_one_device_and_several() {
+        assert_eq!(devices(1), "one device");
+        assert_eq!(devices(3), "up to 3 devices");
+    }
+
+    #[tokio::test]
+    async fn nobody_can_use_up_the_pages_that_ask_a_store() {
+        const CLAIM: &str = "/api/v1/apps/other/licenses/claim";
+        let (router, _) = server().await;
+        // Six addresses, and one network's many: each stops at its own limit.
+        for (path, own, network) in [("/apps/other/buy", 60, 600), (CLAIM, 30, 300)] {
+            for host in 1..=6 {
+                let address = format!("203.0.113.{host}");
+                assert_eq!(let_through(&router, path, &address, 1_000).await, own);
+            }
+            let mut whole = 0;
+            for part in 0..50 {
+                let address = format!("2001:db8:1:{part:x}::1");
+                whole += let_through(&router, path, &address, 1_000).await;
+            }
+            assert_eq!(whole, network, "{path}");
+            let buyer = let_through(&router, path, "198.51.100.1", 3).await;
+            assert_eq!(buyer, 3, "{path} is still there for a buyer");
+        }
+        // The two pages of one purchase count together, other routes not at all.
+        assert_eq!(
+            let_through(&router, "/apps/other/thanks", "203.0.113.1", 5).await,
+            0
+        );
+        assert_eq!(
+            let_through(&router, "/healthz", "203.0.113.1", 500).await,
+            500
+        );
+    }
+
+    #[tokio::test]
+    async fn without_the_header_visitors_do_not_share_one_visitors_limit() {
+        let router = Router::new()
+            .route("/apps/{app}/buy", get(|| async { "ok" }))
+            .layer(from_fn_with_state(limits(None), rate_limit::enforce));
+        assert_eq!(
+            let_through(&router, "/apps/other/buy", "203.0.113.1", 200).await,
+            200
+        );
     }
 
     #[tokio::test]

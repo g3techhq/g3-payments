@@ -656,6 +656,7 @@ mod tests {
                 .store_id("com.example.app.full_game"),
             CatalogProduct::new("membership", PurchaseKind::Subscription)
                 .stripe_price("price_annual")
+                .former_stripe_price("price_annual_2025")
                 .store_id("com.example.app.annual"),
         ])
         .unwrap()
@@ -1174,6 +1175,33 @@ mod tests {
                     .await
                     .unwrap()
                     .owns_at("membership", 999)
+            );
+        }
+
+        #[tokio::test]
+        async fn a_subscription_at_a_former_price_is_still_this_product() {
+            let service = service();
+            service.store().set_customer("cus_1", "carol");
+            let outcome = async |id: &str, price: &str| {
+                let subscription = json!({
+                    "id": id, "customer": "cus_1", "status": "active",
+                    "items": { "data": [ { "price": price, "current_period_end": 5_000 } ] },
+                });
+                deliver(
+                    &service,
+                    delivery(id, "customer.subscription.deleted", 1_000, subscription),
+                )
+                .await
+            };
+            assert_eq!(
+                outcome("sub_1", "price_annual_2025").await,
+                Ok(WebhookOutcome::Handled)
+            );
+            let (_, record) = service.store().get(Provider::Stripe, "sub_1").unwrap();
+            assert_eq!(record.product, ProductKey::from("membership"));
+            assert_eq!(
+                outcome("sub_2", "price_of_another_app").await,
+                Ok(WebhookOutcome::Ignored("other_product"))
             );
         }
 

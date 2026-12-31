@@ -53,7 +53,7 @@ build.
 
 ```toml
 [dependencies]
-g3-payments = { version = "0.3", features = ["native"] }
+g3-payments = { version = "0.4", features = ["native"] }
 ```
 
 ## The standalone server
@@ -77,6 +77,7 @@ The image listens on port 8080 and runs as an unprivileged user.
 | --- | --- |
 | `PUBLIC_URL` | The server's public origin, such as `https://pay.example.com`. Checkout returns here. |
 | `PORT` | Default `8080`. |
+| `CLIENT_IP_HEADER` | The header your proxy writes the visitor's address in, such as `CF-Connecting-IP`. Set it only when nobody can reach the server past that proxy. Without it, only the limits for everybody together hold, and one visitor can use those up. |
 | `STRIPE_SECRET_KEY` | A secret key, or a restricted key with Checkout Sessions read and write. |
 | `G3_PAYMENTS_APPS` | The app ids it sells, comma separated: lower-case letters, digits and `-`. |
 | `SURREALDB_HOST` | Default `ws://127.0.0.1:8000`. |
@@ -93,7 +94,7 @@ Per app, with its id upper-cased and `-` made `_` (`my-app` → `MY_APP`):
 | `<APP>_LICENSE_SIGNING_KEY` | The seed from `gen-key`. |
 | `<APP>_NAME` | Shown on the buy pages. Default: the id. |
 | `<APP>_PRODUCT` | The product key licenses grant. Default `<id>_full`. |
-| `<APP>_MACHINE_LIMIT` | Computers one key may activate. Default `3`. |
+| `<APP>_MACHINE_LIMIT` | Devices one key may activate. Default `3`. |
 
 Every setting that is missing is named at once, and the server will not start
 without them.
@@ -110,6 +111,9 @@ An app sold in the App Store or Google Play as well has more, described under
    at `<PUBLIC_URL>/api/v1/apps/<app>/stripe_webhooks` for
    `checkout.session.completed`, `checkout.session.async_payment_succeeded`
    and `charge.refunded`.
+   In Stripe's settings, turn on the email to customers about successful
+   payments: that receipt carries the license key, for a buyer who closes the
+   thanks page too early.
 3. Set the app's variables and start the server. It loads its schema at
    start; `g3-payments-server migrate start` does that on its own, for a
    migration job with more database rights than the server.
